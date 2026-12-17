@@ -10,6 +10,7 @@ const adminState = {
   refreshing: false,
   pendingRefresh: false,
   lastRefreshAt: 0,
+  pollCount: 0,
 };
 
 const adminEls = {
@@ -311,7 +312,7 @@ async function resetQueue(serviceId, serviceName, btn) {
   }
 }
 
-async function refreshDashboard() {
+async function refreshDashboard(includeReport = true) {
   if (!adminState.admin) return;
   if (adminState.refreshing) {
     adminState.pendingRefresh = true;
@@ -323,17 +324,25 @@ async function refreshDashboard() {
 
   adminState.refreshing = true;
   try {
-    const [qRes, rRes] = await Promise.all([
-      apiFetch("/api/admin/queues", {}, "admin"),
-      apiFetch(`/api/admin/reports?date=${encodeURIComponent(adminState.reportDate)}`, {}, "admin"),
-    ]);
-    adminState.queues = qRes.queues || [];
-    adminState.report = rRes;
+    const shouldFetchReport = includeReport || !adminState.report;
+    if (shouldFetchReport) {
+      const [qRes, rRes] = await Promise.all([
+        apiFetch("/api/admin/queues", {}, "admin"),
+        apiFetch(`/api/admin/reports?date=${encodeURIComponent(adminState.reportDate)}`, {}, "admin"),
+      ]);
+      adminState.queues = qRes.queues || [];
+      adminState.report = rRes;
+    } else {
+      const qRes = await apiFetch("/api/admin/queues", {}, "admin");
+      adminState.queues = qRes.queues || [];
+    }
 
     if (!editingAvgInput) {
       renderQueues();
     }
-    renderReport();
+    if (shouldFetchReport) {
+      renderReport();
+    }
     adminEls.lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (err) {
     if (err.status === 401 || err.status === 403) {
@@ -350,7 +359,7 @@ async function refreshDashboard() {
     adminState.lastRefreshAt = Date.now();
     if (adminState.pendingRefresh) {
       adminState.pendingRefresh = false;
-      refreshDashboard();
+      refreshDashboard(true);
     }
   }
 }
@@ -360,12 +369,15 @@ function startAdminPolling() {
   adminState.eventSource = subscribeQueueUpdates(
     () => {
       if (Date.now() - adminState.lastRefreshAt >= 250) {
-        refreshDashboard();
+        refreshDashboard(true);
       }
     },
     (mode) => setLiveIndicator("admin-live-indicator", mode)
   );
-  adminState.pollTimer = window.setInterval(refreshDashboard, POLL_INTERVAL_MS);
+  adminState.pollTimer = window.setInterval(() => {
+    adminState.pollCount += 1;
+    refreshDashboard(adminState.pollCount % 3 === 0);
+  }, POLL_INTERVAL_MS);
 }
 
 function stopAdminPolling() {

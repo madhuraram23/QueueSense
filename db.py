@@ -537,6 +537,15 @@ class Database:
                 conn.execute("PRAGMA synchronous = NORMAL")
             finally:
                 self._release_pooled(self._sqlite_pool, conn, True)
+        else:
+            # Fast path on warm/existing remote DBs: skip DDL + seed checks in 1 query
+            try:
+                with self.transaction(write=False) as tx:
+                    row = tx.query_one("SELECT COUNT(*) AS cnt FROM services")
+                    if row and int(row["cnt"]) > 0:
+                        return
+            except Exception:
+                pass
 
         if self.backend == "postgres":
             statements = POSTGRES_DDL_STATEMENTS

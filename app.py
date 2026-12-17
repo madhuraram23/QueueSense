@@ -161,6 +161,14 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     app.extensions["queuesense_broker"] = broker
 
     serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="queuesense-auth")
+    actor_cache_lock = threading.Lock()
+    actor_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+    actor_cache_ttl = 60.0
+
+    def cache_actor(actor: dict[str, Any]) -> None:
+        key = (actor["role"], int(actor["id"]))
+        with actor_cache_lock:
+            actor_cache[key] = (time.monotonic() + actor_cache_ttl, actor)
 
     @app.before_request
     def _ensure_db_ready() -> Any:
@@ -201,7 +209,13 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             return None
 
         role = payload["role"]
-        actor_id = payload["id"]
+        actor_id = int(payload["id"])
+        now_mono = time.monotonic()
+        with actor_cache_lock:
+            cached = actor_cache.get((role, actor_id))
+            if cached and cached[0] > now_mono:
+                return dict(cached[1])
+
         with db.transaction(write=False) as tx:
             if role == "user":
                 user = tx.query_one(
@@ -210,13 +224,15 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 )
                 if not user:
                     return None
-                return {
+                actor = {
                     "role": "user",
                     "id": user["id"],
                     "name": user["name"],
                     "phone_email": user["phone_email"],
                     "has_password": bool(user["password_hash"]),
                 }
+                cache_actor(actor)
+                return actor
             if role == "admin":
                 admin = tx.query_one(
                     "SELECT id, username FROM admins WHERE id = %s",
@@ -224,11 +240,13 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 )
                 if not admin:
                     return None
-                return {
+                actor = {
                     "role": "admin",
                     "id": admin["id"],
                     "username": admin["username"],
                 }
+                cache_actor(actor)
+                return actor
         return None
 
     def require_user(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -368,18 +386,20 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 )
                 status_code = 201
 
+        user_obj = {
+            "id": user_id,
+            "name": name,
+            "phone_email": contact,
+            "has_password": bool(password),
+        }
+        cache_actor({"role": "user", **user_obj})
         token = issue_auth_token("user", user_id)
         return (
             jsonify(
                 {
                     "role": "user",
                     "token": token,
-                    "user": {
-                        "id": user_id,
-                        "name": name,
-                        "phone_email": contact,
-                        "has_password": bool(password),
-                    },
+                    "user": user_obj,
                 }
             ),
             status_code,
@@ -423,17 +443,19 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                         "VALUES (%s, %s, %s, %s)",
                         (name, contact, None, db.now_param()),
                     )
+                    user_obj = {
+                        "id": user_id,
+                        "name": name,
+                        "phone_email": contact,
+                        "has_password": False,
+                    }
+                    cache_actor({"role": "user", **user_obj})
                     token = issue_auth_token("user", user_id)
                     return jsonify(
                         {
                             "role": "user",
                             "token": token,
-                            "user": {
-                                "id": user_id,
-                                "name": name,
-                                "phone_email": contact,
-                                "has_password": False,
-                            },
+                            "user": user_obj,
                         }
                     )
                 return jsonify({"error": "Invalid credentials or account not found."}), 401
@@ -445,17 +467,19 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 tx.execute("UPDATE users SET name = %s WHERE id = %s", (name, user["id"]))
                 user["name"] = name
 
+        user_obj = {
+            "id": user["id"],
+            "name": user["name"],
+            "phone_email": user["phone_email"],
+            "has_password": bool(user["password_hash"]),
+        }
+        cache_actor({"role": "user", **user_obj})
         token = issue_auth_token("user", user["id"])
         return jsonify(
             {
                 "role": "user",
                 "token": token,
-                "user": {
-                    "id": user["id"],
-                    "name": user["name"],
-                    "phone_email": user["phone_email"],
-                    "has_password": bool(user["password_hash"]),
-                },
+                "user": user_obj,
             }
         )
 
@@ -478,12 +502,14 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             if not admin or not check_password_hash(admin["password_hash"], password):
                 return jsonify({"error": "Invalid admin username or password."}), 401
 
+        admin_obj = {"id": admin["id"], "username": admin["username"]}
+        cache_actor({"role": "admin", **admin_obj})
         token = issue_auth_token("admin", admin["id"])
         return jsonify(
             {
                 "role": "admin",
                 "token": token,
-                "admin": {"id": admin["id"], "username": admin["username"]},
+                "admin": admin_obj,
             }
         )
 
@@ -543,22 +569,64 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
         today_db = db.today_param()
         with db.transaction(write=False) as tx:
             rows = tx.query_all(
-                "SELECT * FROM tokens "
-                "WHERE user_id = %s AND (token_date = %s OR status IN ('waiting', 'serving')) "
-                "ORDER BY CASE WHEN status IN ('serving', 'waiting') THEN 0 ELSE 1 END, "
-                "created_at DESC, id DESC",
+                "SELECT t.*, s.name AS service_name, s.avg_service_minutes, s.status AS service_status "
+                "FROM tokens t JOIN services s ON s.id = t.service_id "
+                "WHERE t.user_id = %s AND (t.token_date = %s OR t.status IN ('waiting', 'serving')) "
+                "ORDER BY CASE WHEN t.status IN ('serving', 'waiting') THEN 0 ELSE 1 END, "
+                "t.created_at DESC, t.id DESC",
                 (actor["id"], today_db),
             )
-            services_map = {
-                s["id"]: s
-                for s in tx.query_all(
-                    "SELECT id, name, avg_service_minutes, status FROM services"
+            active_rows = []
+            if any(r["status"] in ("waiting", "serving") for r in rows):
+                active_rows = tx.query_all(
+                    "SELECT service_id, token_no, status FROM tokens "
+                    "WHERE token_date = %s AND status IN ('waiting', 'serving')",
+                    (today_db,),
                 )
-            }
-            tokens = [
-                _compute_token_view(tx, row, services_map.get(row["service_id"]))
-                for row in rows
-            ]
+
+        serving_by_service: dict[int, int] = {}
+        waiting_by_service: dict[int, list[int]] = {}
+        for ar in active_rows:
+            sid = ar["service_id"]
+            if ar["status"] == "serving":
+                cur = serving_by_service.get(sid)
+                if cur is None or ar["token_no"] < cur:
+                    serving_by_service[sid] = ar["token_no"]
+            elif ar["status"] == "waiting":
+                waiting_by_service.setdefault(sid, []).append(ar["token_no"])
+
+        tokens = []
+        for r in rows:
+            sid = r["service_id"]
+            current_token = serving_by_service.get(sid)
+            avg_mins = int(r["avg_service_minutes"])
+            if r["status"] == "waiting":
+                ahead_waiting = sum(1 for no in waiting_by_service.get(sid, ()) if no < r["token_no"])
+                people_ahead = ahead_waiting + (1 if current_token is not None else 0)
+                estimated_wait = people_ahead * avg_mins
+            else:
+                people_ahead = 0
+                estimated_wait = 0
+
+            tokens.append(
+                {
+                    "id": r["id"],
+                    "token_no": r["token_no"],
+                    "token_date": serialize_dt(r["token_date"]),
+                    "user_id": r["user_id"],
+                    "service_id": sid,
+                    "service_name": r["service_name"],
+                    "service_status": r["service_status"],
+                    "avg_service_minutes": avg_mins,
+                    "status": r["status"],
+                    "current_token": current_token,
+                    "people_ahead": people_ahead,
+                    "estimated_wait_minutes": estimated_wait,
+                    "created_at": serialize_dt(r["created_at"]),
+                    "served_at": serialize_dt(r["served_at"]),
+                    "completed_at": serialize_dt(r["completed_at"]),
+                }
+            )
         return jsonify({"tokens": tokens})
 
     @app.post("/api/tokens")
@@ -601,12 +669,18 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                     }
                 ), 409
 
-            max_row = tx.query_one(
-                "SELECT MAX(token_no) AS max_no FROM tokens "
-                "WHERE service_id = %s AND token_date = %s",
+            stats_row = tx.query_one(
+                "SELECT "
+                "COALESCE(MAX(token_no), 0) AS max_no, "
+                "MIN(CASE WHEN status = 'serving' THEN token_no END) AS current_token, "
+                "COALESCE(SUM(CASE WHEN status IN ('waiting', 'serving') THEN 1 ELSE 0 END), 0) AS ahead "
+                "FROM tokens WHERE service_id = %s AND token_date = %s",
                 (service_id, today_db),
             )
-            next_no = (int(max_row["max_no"]) if max_row and max_row["max_no"] is not None else 0) + 1
+            next_no = int(stats_row["max_no"]) + 1 if stats_row else 1
+            current_token = stats_row["current_token"] if stats_row else None
+            people_ahead = int(stats_row["ahead"]) if stats_row else 0
+            avg_mins = int(service["avg_service_minutes"])
 
             token_id = tx.insert(
                 "INSERT INTO tokens "
@@ -614,8 +688,23 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 "VALUES (%s, %s, %s, %s, 'waiting', %s)",
                 (next_no, today_db, actor["id"], service_id, now_db),
             )
-            created_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
-            token_view = _compute_token_view(tx, created_row, service)
+            token_view = {
+                "id": token_id,
+                "token_no": next_no,
+                "token_date": serialize_dt(today_db),
+                "user_id": actor["id"],
+                "service_id": service_id,
+                "service_name": service["name"],
+                "service_status": service["status"],
+                "avg_service_minutes": avg_mins,
+                "status": "waiting",
+                "current_token": current_token,
+                "people_ahead": people_ahead,
+                "estimated_wait_minutes": people_ahead * avg_mins,
+                "created_at": serialize_dt(now_db),
+                "served_at": None,
+                "completed_at": None,
+            }
 
         broker.publish("token_created", service_id)
         return jsonify({"token": token_view}), 201
@@ -669,51 +758,57 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             services = tx.query_all(
                 "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
             )
-            queues = []
-            for svc in services:
-                rows = tx.query_all(
-                    "SELECT t.*, u.name AS user_name, u.phone_email AS user_contact "
-                    "FROM tokens t JOIN users u ON u.id = t.user_id "
-                    "WHERE t.service_id = %s AND t.token_date = %s "
-                    "ORDER BY t.token_no ASC",
-                    (svc["id"], today_db),
-                )
-                serving = None
-                waiting = []
-                recent = []
-                for r in rows:
-                    item = {
-                        "id": r["id"],
-                        "token_no": r["token_no"],
-                        "token_date": serialize_dt(r["token_date"]),
-                        "user_id": r["user_id"],
-                        "user_name": r["user_name"],
-                        "user_contact": r["user_contact"],
-                        "service_id": r["service_id"],
-                        "status": r["status"],
-                        "created_at": serialize_dt(r["created_at"]),
-                        "served_at": serialize_dt(r["served_at"]),
-                        "completed_at": serialize_dt(r["completed_at"]),
-                    }
-                    if r["status"] == "serving" and serving is None:
-                        serving = item
-                    elif r["status"] == "waiting":
-                        waiting.append(item)
-                    else:
-                        recent.append(item)
+            all_rows = tx.query_all(
+                "SELECT t.*, u.name AS user_name, u.phone_email AS user_contact "
+                "FROM tokens t JOIN users u ON u.id = t.user_id "
+                "WHERE t.token_date = %s "
+                "ORDER BY t.token_no ASC",
+                (today_db,),
+            )
 
-                queues.append(
-                    {
-                        "id": svc["id"],
-                        "name": svc["name"],
-                        "avg_service_minutes": int(svc["avg_service_minutes"]),
-                        "status": svc["status"],
-                        "serving_token": serving,
-                        "waiting_tokens": waiting,
-                        "waiting_count": len(waiting),
-                        "recent_tokens": list(reversed(recent[-8:])),
-                    }
-                )
+        rows_by_service: dict[int, list[dict[str, Any]]] = {}
+        for r in all_rows:
+            rows_by_service.setdefault(r["service_id"], []).append(r)
+
+        queues = []
+        for svc in services:
+            rows = rows_by_service.get(svc["id"], ())
+            serving = None
+            waiting = []
+            recent = []
+            for r in rows:
+                item = {
+                    "id": r["id"],
+                    "token_no": r["token_no"],
+                    "token_date": serialize_dt(r["token_date"]),
+                    "user_id": r["user_id"],
+                    "user_name": r["user_name"],
+                    "user_contact": r["user_contact"],
+                    "service_id": r["service_id"],
+                    "status": r["status"],
+                    "created_at": serialize_dt(r["created_at"]),
+                    "served_at": serialize_dt(r["served_at"]),
+                    "completed_at": serialize_dt(r["completed_at"]),
+                }
+                if r["status"] == "serving" and serving is None:
+                    serving = item
+                elif r["status"] == "waiting":
+                    waiting.append(item)
+                else:
+                    recent.append(item)
+
+            queues.append(
+                {
+                    "id": svc["id"],
+                    "name": svc["name"],
+                    "avg_service_minutes": int(svc["avg_service_minutes"]),
+                    "status": svc["status"],
+                    "serving_token": serving,
+                    "waiting_tokens": waiting,
+                    "waiting_count": len(waiting),
+                    "recent_tokens": list(reversed(recent[-8:])),
+                }
+            )
         return jsonify({"queues": queues, "date": today})
 
     @app.post("/api/admin/services/<int:service_id>/next")

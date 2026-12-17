@@ -290,6 +290,12 @@ async function handleTakeToken(serviceId, btn) {
       "user"
     );
     state.tokens = [res.token, ...state.tokens.filter((t) => t.id !== res.token.id)];
+    const svc = state.services.find((s) => s.id === serviceId);
+    if (svc) {
+      svc.queue_length = (svc.queue_length || 0) + 1;
+      svc.estimated_wait_minutes =
+        (svc.queue_length + (svc.current_token ? 1 : 0)) * svc.avg_service_minutes;
+    }
     renderTokens();
     renderServices();
     showBanner(
@@ -297,7 +303,12 @@ async function handleTakeToken(serviceId, btn) {
       `Token #${res.token.token_no} issued for ${res.token.service_name}!`,
       "success"
     );
-    await refreshAll();
+    apiFetch("/api/services", {}, "user")
+      .then((svcRes) => {
+        state.services = svcRes.services || [];
+        renderServices();
+      })
+      .catch(() => {});
   } catch (err) {
     showBanner("alert-banner", err.message, "error");
     await refreshAll();
@@ -308,9 +319,17 @@ async function handleCancelToken(tokenId, btn) {
   showBanner("alert-banner", "");
   btn.disabled = true;
   try {
-    await apiFetch(`/api/tokens/${tokenId}`, { method: "DELETE" }, "user");
+    const res = await apiFetch(`/api/tokens/${tokenId}`, { method: "DELETE" }, "user");
+    state.tokens = state.tokens.map((t) => (t.id === tokenId ? res.token : t));
+    renderTokens();
+    renderServices();
     showBanner("alert-banner", "Your token has been cancelled.", "success");
-    await refreshAll();
+    apiFetch("/api/services", {}, "user")
+      .then((svcRes) => {
+        state.services = svcRes.services || [];
+        renderServices();
+      })
+      .catch(() => {});
   } catch (err) {
     showBanner("alert-banner", err.message, "error");
     btn.disabled = false;

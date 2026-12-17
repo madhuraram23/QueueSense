@@ -2,7 +2,7 @@
 
 const API_BASE = window.QUEUESENSE_API_BASE || "";
 const IS_SERVERLESS_HOST = window.location.hostname.endsWith(".vercel.app");
-const POLL_INTERVAL_MS = IS_SERVERLESS_HOST ? 2500 : 5000;
+const POLL_INTERVAL_MS = IS_SERVERLESS_HOST ? 4000 : 5000;
 
 function getTokenKey(role) {
   return role === "admin" ? "queuesense_admin_token" : "queuesense_user_token";
