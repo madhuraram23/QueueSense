@@ -9,8 +9,15 @@ class Config:
     SECRET_KEY = os.environ.get("QUEUESENSE_SECRET_KEY", "queuesense-dev-secret-change-in-prod")
     TOKEN_TTL_SECONDS = int(os.environ.get("QUEUESENSE_TOKEN_TTL", str(60 * 60 * 24)))
 
+    IS_VERCEL = bool(os.environ.get("VERCEL"))
+
     # Database mode: "auto" (try MySQL first, fall back to SQLite), "mysql", or "sqlite"
-    DB_BACKEND = os.environ.get("QUEUESENSE_DB_BACKEND", "auto").lower()
+    _default_backend = (
+        "sqlite"
+        if (IS_VERCEL and not os.environ.get("MYSQL_HOST"))
+        else "auto"
+    )
+    DB_BACKEND = os.environ.get("QUEUESENSE_DB_BACKEND", _default_backend).lower()
 
     # MySQL configuration
     MYSQL_HOST = os.environ.get("MYSQL_HOST", "127.0.0.1")
@@ -19,12 +26,12 @@ class Config:
     MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
     MYSQL_DATABASE = os.environ.get("MYSQL_DATABASE", "queuesense")
 
-    # SQLite fallback path (used when MySQL is unavailable or DB_BACKEND=sqlite)
+    # SQLite fallback path (Vercel's deployment filesystem is read-only outside /tmp)
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    SQLITE_PATH = os.environ.get(
-        "QUEUESENSE_SQLITE_PATH",
-        os.path.join(BASE_DIR, "queuesense.db"),
+    _default_sqlite_path = (
+        "/tmp/queuesense.db" if IS_VERCEL else os.path.join(BASE_DIR, "queuesense.db")
     )
+    SQLITE_PATH = os.environ.get("QUEUESENSE_SQLITE_PATH", _default_sqlite_path)
 
     # Default admin seed credentials (override in production via environment variables)
     DEFAULT_ADMIN_USERNAME = os.environ.get("QUEUESENSE_ADMIN_USER", "admin")

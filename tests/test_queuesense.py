@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("QUEUESENSE_DB_BACKEND", "sqlite")
+os.environ.setdefault(
+    "QUEUESENSE_SQLITE_PATH", os.path.join(tempfile.gettempdir(), "queuesense_import.db")
+)
 
 from app import create_app
 

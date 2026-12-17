@@ -881,9 +881,10 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     return app
 
 
+app = create_app()
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    application = create_app()
     host = os.environ.get("FLASK_HOST", "127.0.0.1")
     port = int(os.environ.get("FLASK_PORT", "5000"))
-    application.run(host=host, port=port, debug=os.environ.get("FLASK_DEBUG", "0") == "1")
+    app.run(host=host, port=port, debug=os.environ.get("FLASK_DEBUG", "0") == "1")
