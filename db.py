@@ -8,6 +8,7 @@ import queue
 import sqlite3
 import ssl
 import threading
+import time
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Iterator
@@ -333,6 +334,7 @@ class Database:
         self.backend = self._resolve_backend()
         self._sqlite_lock = threading.RLock()
         self._sqlite_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=12)
+        self._use_pg_pool = not bool(getattr(self.config, "IS_VERCEL", False))
         self._pg_pool: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=8)
         self._pg_params = (
             parse_postgres_url(self.config.DATABASE_URL)
@@ -423,10 +425,18 @@ class Database:
 
     def _connect(self) -> Any:
         if self.backend == "postgres":
+            if self._use_pg_pool:
+                try:
+                    return self._pg_pool.get_nowait()
+                except queue.Empty:
+                    pass
             try:
-                return self._pg_pool.get_nowait()
-            except queue.Empty:
                 return pg8000_dbapi.connect(**self._pg_params)
+            except Exception as exc:
+                if "EMAXCONNSESSION" in str(exc) or "max clients" in str(exc).lower():
+                    time.sleep(0.35)
+                    return pg8000_dbapi.connect(**self._pg_params)
+                raise
 
         if self.backend == "mysql":
             if self._mysql_pool is not None:
@@ -511,7 +521,9 @@ class Database:
                     pass
                 raise
             finally:
-                self._release_pooled(self._pg_pool, conn, healthy)
+                self._release_pooled(
+                    self._pg_pool, conn, healthy and self._use_pg_pool
+                )
         else:
             conn = self._connect()
             try:
@@ -544,8 +556,10 @@ class Database:
                     row = tx.query_one("SELECT COUNT(*) AS cnt FROM services")
                     if row and int(row["cnt"]) > 0:
                         return
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "42p01" not in msg and "does not exist" not in msg and "no such table" not in msg:
+                    raise
 
         if self.backend == "postgres":
             statements = POSTGRES_DDL_STATEMENTS
