@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QueueSense — Admin Dashboard</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">QS</span>
+        <span>QueueSense Admin</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="live-pill">
+          <span class="live-dot"></span>
+          Live · refreshes every 5s
+        </span>
+        <span id="admin-badge" class="muted hidden"></span>
+        <button id="admin-refresh-btn" class="btn btn-secondary btn-sm hidden" type="button">Refresh</button>
+        <button id="admin-logout-btn" class="btn btn-secondary btn-sm hidden" type="button">Sign Out</button>
+        <a href="/" class="btn btn-secondary btn-sm">User Portal</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="admin-alert" class="alert hidden" role="alert"></div>
+
+    <!-- Admin Login Card -->
+    <section id="admin-login-card" class="card" style="max-width: 480px; margin: 2rem auto;">
+      <div class="card-header">
+        <div>
+          <h1 class="card-title">Admin Sign In</h1>
+          <p class="muted" style="margin: 0.2rem 0 0;">
+            Default local credentials: <code>admin</code> / <code>admin123</code>
+          </p>
+        </div>
+      </div>
+      <form id="admin-login-form" class="form-grid" style="grid-template-columns: 1fr;" novalidate>
+        <div class="field">
+          <label for="admin-username">Username</label>
+          <input id="admin-username" type="text" placeholder="admin" required autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="admin-password">Password</label>
+          <input id="admin-password" type="password" placeholder="Enter admin password" required autocomplete="current-password" />
+        </div>
+        <button id="admin-login-btn" class="btn btn-primary" type="submit">Sign In to Dashboard</button>
+      </form>
+    </section>
+
+    <!-- Authenticated Dashboard -->
+    <div id="admin-dashboard" class="hidden">
+      <!-- Live Queue Management -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Service Queues</h2>
+            <p class="muted" style="margin: 0.15rem 0 0;">
+              Call next tokens, complete or skip, pause/resume queues, and tune service times.
+            </p>
+          </div>
+          <span id="admin-last-updated" class="muted"></span>
+        </div>
+        <div id="queues-grid" class="grid-2"></div>
+      </section>
+
+      <!-- Daily Report -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Daily Report</h2>
+            <p class="muted" style="margin: 0.15rem 0 0;">
+              Completed tokens and average wait times (cancelled tokens from resets stay recorded).
+            </p>
+          </div>
+          <div class="controls-row">
+            <label for="report-date" class="muted">Date</label>
+            <input id="report-date" type="date" style="width: auto;" />
+          </div>
+        </div>
+
+        <div id="report-summary" class="stats-grid"></div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Service</th>
+                <th>Served</th>
+                <th>Waiting</th>
+                <th>Serving</th>
+                <th>Cancelled</th>
+                <th>Skipped</th>
+                <th>Avg Wait</th>
+                <th>Configured Avg</th>
+              </tr>
+            </thead>
+            <tbody id="report-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/admin.js"></script>
+</body>
+</html>

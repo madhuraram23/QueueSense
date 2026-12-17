@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QueueSense — Smart Queue Portal</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">QS</span>
+        <span>QueueSense</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="live-pill" id="live-indicator">
+          <span class="live-dot"></span>
+          Live · refreshes every 5s
+        </span>
+        <span id="user-badge" class="muted hidden"></span>
+        <button id="refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+        <button id="logout-btn" class="btn btn-secondary btn-sm hidden" type="button">Sign Out</button>
+        <a href="/admin" class="btn btn-secondary btn-sm">Admin Dashboard</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="alert-banner" class="alert hidden" role="alert"></div>
+
+    <!-- Step 1: Sign in / Register (hidden once authenticated) -->
+    <section id="auth-card" class="card">
+      <div class="card-header">
+        <div>
+          <h1 class="card-title">Step 1 · Enter Your Details</h1>
+          <p class="muted" style="margin: 0.2rem 0 0;">
+            Quick check-in with just your name &amp; phone, or use an account with a password.
+          </p>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-auth-mode="quick">Quick Check-In (Name &amp; Phone)</button>
+        <button type="button" class="tab-btn" data-auth-mode="login">Login with Password</button>
+        <button type="button" class="tab-btn" data-auth-mode="register">Create Account</button>
+      </div>
+
+      <form id="auth-form" class="form-grid" novalidate>
+        <div class="field" id="field-name">
+          <label for="auth-name">Full Name</label>
+          <input id="auth-name" type="text" placeholder="e.g. Priya Sharma" autocomplete="name" />
+        </div>
+        <div class="field" id="field-contact">
+          <label for="auth-contact">Phone Number or Email</label>
+          <input id="auth-contact" type="text" placeholder="e.g. 9876543210 or you@example.com" required />
+        </div>
+        <div class="field hidden" id="field-password">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" placeholder="Minimum 4 characters" autocomplete="current-password" />
+        </div>
+        <div class="field" style="justify-content: flex-end;">
+          <button id="auth-submit-btn" class="btn btn-primary" type="submit">Continue</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Active & Recent Tokens -->
+    <section id="my-tokens-section" class="card hidden">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Your Queue Tokens</h2>
+          <p class="muted" style="margin: 0.15rem 0 0;">
+            Estimated wait updates automatically as tokens are called or cancelled.
+          </p>
+        </div>
+      </div>
+      <div id="my-tokens-list" class="grid-2"></div>
+    </section>
+
+    <!-- Step 2 & 3: Select Service & Generate Token -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Available Services</h2>
+          <p class="muted" style="margin: 0.15rem 0 0;">
+            Select a service to take a digital token (one active token per service).
+          </p>
+        </div>
+        <span id="last-updated" class="muted"></span>
+      </div>
+      <div id="services-list" class="grid-2"></div>
+    </section>
+  </main>
+
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/user.js"></script>
+</body>
+</html>

@@ -1,0 +1,889 @@
+"""QueueSense Flask REST API and static frontend host."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import date, datetime
+from functools import wraps
+from typing import Any, Callable
+
+from flask import Flask, jsonify, request, send_from_directory, session
+from flask_cors import CORS
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from config import Config
+from db import Database, TransactionContext, now_str, parse_dt, serialize_dt, today_str
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_DIGITS_RE = re.compile(r"\d")
+
+
+def _is_valid_contact(value: str) -> bool:
+    """Validate that a contact string looks like an email address or phone number."""
+    if EMAIL_RE.match(value):
+        return True
+    digits = PHONE_DIGITS_RE.findall(value)
+    return len(digits) >= 7 and len(value) <= 40
+
+
+def _normalize_contact(value: str) -> str:
+    value = value.strip()
+    if "@" in value:
+        return value.lower()
+    return value
+
+
+def _compute_token_view(
+    tx: TransactionContext,
+    token_row: dict[str, Any],
+    service_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach current_token, people_ahead, and estimated_wait_minutes to a token row."""
+    if service_row is None:
+        service_row = tx.query_one(
+            "SELECT id, name, avg_service_minutes, status FROM services WHERE id = %s",
+            (token_row["service_id"],),
+        )
+
+    service_id = token_row["service_id"]
+    t_date = serialize_dt(token_row["token_date"])
+
+    serving_row = tx.query_one(
+        "SELECT token_no FROM tokens "
+        "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
+        "ORDER BY token_no ASC LIMIT 1",
+        (service_id, t_date),
+    )
+    current_token = serving_row["token_no"] if serving_row else None
+
+    if token_row["status"] == "waiting":
+        ahead_row = tx.query_one(
+            "SELECT COUNT(*) AS cnt FROM tokens "
+            "WHERE service_id = %s AND token_date = %s "
+            "AND (status = 'serving' OR (status = 'waiting' AND token_no < %s))",
+            (service_id, t_date, token_row["token_no"]),
+        )
+        people_ahead = int(ahead_row["cnt"]) if ahead_row else 0
+        avg_mins = int(service_row["avg_service_minutes"]) if service_row else 5
+        estimated_wait = people_ahead * avg_mins
+    else:
+        people_ahead = 0
+        estimated_wait = 0
+
+    return {
+        "id": token_row["id"],
+        "token_no": token_row["token_no"],
+        "token_date": t_date,
+        "user_id": token_row["user_id"],
+        "service_id": service_id,
+        "service_name": service_row["name"] if service_row else None,
+        "service_status": service_row["status"] if service_row else None,
+        "avg_service_minutes": int(service_row["avg_service_minutes"]) if service_row else 0,
+        "status": token_row["status"],
+        "current_token": current_token,
+        "people_ahead": people_ahead,
+        "estimated_wait_minutes": estimated_wait,
+        "created_at": serialize_dt(token_row["created_at"]),
+        "served_at": serialize_dt(token_row["served_at"]),
+        "completed_at": serialize_dt(token_row["completed_at"]),
+    }
+
+
+def create_app(config_override: dict[str, Any] | None = None) -> Flask:
+    """Create and configure the QueueSense Flask application."""
+    static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+    app = Flask(__name__, static_folder=static_dir, static_url_path="/static")
+    app.config.from_object(Config)
+    if config_override:
+        app.config.update(config_override)
+
+    CORS(app, supports_credentials=True)
+
+    cfg_obj = type("RuntimeConfig", (), dict(app.config))
+    db = Database(cfg_obj)
+    app.extensions["queuesense_db"] = db
+
+    serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="queuesense-auth")
+
+    def issue_auth_token(role: str, actor_id: int) -> str:
+        payload = {"role": role, "id": actor_id}
+        session["auth"] = payload
+        return serializer.dumps(payload)
+
+    def get_current_actor() -> dict[str, Any] | None:
+        auth_header = request.headers.get("Authorization", "")
+        payload = None
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header[7:].strip()
+            if raw_token:
+                try:
+                    payload = serializer.loads(
+                        raw_token, max_age=app.config["TOKEN_TTL_SECONDS"]
+                    )
+                except (BadSignature, SignatureExpired):
+                    return None
+        elif isinstance(session.get("auth"), dict):
+            payload = session["auth"]
+
+        if not payload or "role" not in payload or "id" not in payload:
+            return None
+
+        role = payload["role"]
+        actor_id = payload["id"]
+        with db.transaction(write=False) as tx:
+            if role == "user":
+                user = tx.query_one(
+                    "SELECT id, name, phone_email, password_hash FROM users WHERE id = %s",
+                    (actor_id,),
+                )
+                if not user:
+                    return None
+                return {
+                    "role": "user",
+                    "id": user["id"],
+                    "name": user["name"],
+                    "phone_email": user["phone_email"],
+                    "has_password": bool(user["password_hash"]),
+                }
+            if role == "admin":
+                admin = tx.query_one(
+                    "SELECT id, username FROM admins WHERE id = %s",
+                    (actor_id,),
+                )
+                if not admin:
+                    return None
+                return {
+                    "role": "admin",
+                    "id": admin["id"],
+                    "username": admin["username"],
+                }
+        return None
+
+    def require_user(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            actor = get_current_actor()
+            if not actor:
+                return jsonify({"error": "Authentication required."}), 401
+            if actor["role"] != "user":
+                return jsonify({"error": "User account required."}), 403
+            return fn(actor, *args, **kwargs)
+
+        return wrapper
+
+    def require_admin(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            actor = get_current_actor()
+            if not actor:
+                return jsonify({"error": "Admin authentication required."}), 401
+            if actor["role"] != "admin":
+                return jsonify({"error": "Forbidden: admin privileges required."}), 403
+            return fn(actor, *args, **kwargs)
+
+        return wrapper
+
+    # ------------------------------------------------------------------
+    # Frontend page routes
+    # ------------------------------------------------------------------
+    @app.get("/")
+    def serve_user_page() -> Any:
+        return send_from_directory(static_dir, "index.html")
+
+    @app.get("/admin")
+    def serve_admin_page() -> Any:
+        return send_from_directory(static_dir, "admin.html")
+
+    # ------------------------------------------------------------------
+    # Health & Auth endpoints
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    def health() -> Any:
+        return jsonify({"status": "ok", "db_backend": db.backend})
+
+    @app.post("/api/register")
+    def register() -> Any:
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name", "")).strip()
+        raw_contact = (
+            data.get("phone_email")
+            or data.get("contact")
+            or data.get("phone")
+            or data.get("email")
+            or ""
+        )
+        contact = _normalize_contact(str(raw_contact))
+        password = data.get("password")
+        password = str(password) if password is not None else ""
+
+        if len(name) < 2 or len(name) > 120:
+            return jsonify({"error": "Name must be between 2 and 120 characters."}), 400
+        if not contact or not _is_valid_contact(contact):
+            return jsonify({"error": "Please enter a valid phone number or email address."}), 400
+        if password and len(password) < 4:
+            return jsonify({"error": "Password must be at least 4 characters."}), 400
+
+        with db.transaction(write=True) as tx:
+            existing = tx.query_one(
+                "SELECT id, name, phone_email, password_hash FROM users WHERE phone_email = %s",
+                (contact,),
+            )
+            if existing:
+                if password or existing["password_hash"]:
+                    return jsonify(
+                        {
+                            "error": (
+                                "An account with this phone/email already exists. "
+                                "Please log in instead."
+                            )
+                        }
+                    ), 409
+                # Quick name + phone-only re-entry for passwordless account
+                if existing["name"] != name:
+                    tx.execute("UPDATE users SET name = %s WHERE id = %s", (name, existing["id"]))
+                user_id = existing["id"]
+                status_code = 200
+            else:
+                pw_hash = generate_password_hash(password) if password else None
+                user_id = tx.execute(
+                    "INSERT INTO users (name, phone_email, password_hash, created_at) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (name, contact, pw_hash, now_str()),
+                )
+                status_code = 201
+
+        token = issue_auth_token("user", user_id)
+        return (
+            jsonify(
+                {
+                    "role": "user",
+                    "token": token,
+                    "user": {
+                        "id": user_id,
+                        "name": name,
+                        "phone_email": contact,
+                        "has_password": bool(password),
+                    },
+                }
+            ),
+            status_code,
+        )
+
+    @app.post("/api/login")
+    def login() -> Any:
+        data = request.get_json(silent=True) or {}
+
+        # Admin login path when username or role='admin' is supplied
+        if data.get("role") == "admin" or "username" in data:
+            return _handle_admin_login(data)
+
+        raw_contact = (
+            data.get("phone_email")
+            or data.get("contact")
+            or data.get("phone")
+            or data.get("email")
+            or ""
+        )
+        contact = _normalize_contact(str(raw_contact))
+        password = data.get("password")
+        password = str(password) if password is not None else ""
+        name = str(data.get("name", "")).strip()
+
+        if not contact or not _is_valid_contact(contact):
+            return jsonify({"error": "Please enter a valid phone number or email address."}), 400
+
+        with db.transaction(write=True) as tx:
+            user = tx.query_one(
+                "SELECT id, name, phone_email, password_hash FROM users WHERE phone_email = %s",
+                (contact,),
+            )
+            if not user:
+                # Support seamless "name and phone only" sign-in if name is supplied without password
+                if name and not password:
+                    if len(name) < 2 or len(name) > 120:
+                        return jsonify({"error": "Name must be between 2 and 120 characters."}), 400
+                    user_id = tx.execute(
+                        "INSERT INTO users (name, phone_email, password_hash, created_at) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (name, contact, None, now_str()),
+                    )
+                    token = issue_auth_token("user", user_id)
+                    return jsonify(
+                        {
+                            "role": "user",
+                            "token": token,
+                            "user": {
+                                "id": user_id,
+                                "name": name,
+                                "phone_email": contact,
+                                "has_password": False,
+                            },
+                        }
+                    )
+                return jsonify({"error": "Invalid credentials or account not found."}), 401
+
+            if user["password_hash"]:
+                if not password or not check_password_hash(user["password_hash"], password):
+                    return jsonify({"error": "Invalid phone/email or password."}), 401
+            elif name and user["name"] != name:
+                tx.execute("UPDATE users SET name = %s WHERE id = %s", (name, user["id"]))
+                user["name"] = name
+
+        token = issue_auth_token("user", user["id"])
+        return jsonify(
+            {
+                "role": "user",
+                "token": token,
+                "user": {
+                    "id": user["id"],
+                    "name": user["name"],
+                    "phone_email": user["phone_email"],
+                    "has_password": bool(user["password_hash"]),
+                },
+            }
+        )
+
+    @app.post("/api/admin/login")
+    def admin_login() -> Any:
+        data = request.get_json(silent=True) or {}
+        return _handle_admin_login(data)
+
+    def _handle_admin_login(data: dict[str, Any]) -> Any:
+        username = str(data.get("username", "")).strip()
+        password = str(data.get("password", ""))
+        if not username or not password:
+            return jsonify({"error": "Username and password are required."}), 400
+
+        with db.transaction(write=False) as tx:
+            admin = tx.query_one(
+                "SELECT id, username, password_hash FROM admins WHERE username = %s",
+                (username,),
+            )
+            if not admin or not check_password_hash(admin["password_hash"], password):
+                return jsonify({"error": "Invalid admin username or password."}), 401
+
+        token = issue_auth_token("admin", admin["id"])
+        return jsonify(
+            {
+                "role": "admin",
+                "token": token,
+                "admin": {"id": admin["id"], "username": admin["username"]},
+            }
+        )
+
+    @app.post("/api/logout")
+    def logout() -> Any:
+        session.pop("auth", None)
+        return jsonify({"message": "Logged out successfully."})
+
+    @app.get("/api/me")
+    def me() -> Any:
+        actor = get_current_actor()
+        if not actor:
+            return jsonify({"error": "Not authenticated."}), 401
+        return jsonify(actor)
+
+    # ------------------------------------------------------------------
+    # Public Services & User Token endpoints
+    # ------------------------------------------------------------------
+    @app.get("/api/services")
+    def list_services() -> Any:
+        today = today_str()
+        with db.transaction(write=False) as tx:
+            services = tx.query_all(
+                "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
+            )
+            result = []
+            for svc in services:
+                waiting_row = tx.query_one(
+                    "SELECT COUNT(*) AS cnt FROM tokens "
+                    "WHERE service_id = %s AND token_date = %s AND status = 'waiting'",
+                    (svc["id"], today),
+                )
+                serving_row = tx.query_one(
+                    "SELECT token_no FROM tokens "
+                    "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
+                    "ORDER BY token_no ASC LIMIT 1",
+                    (svc["id"], today),
+                )
+                queue_length = int(waiting_row["cnt"]) if waiting_row else 0
+                has_serving = 1 if serving_row else 0
+                avg_mins = int(svc["avg_service_minutes"])
+                result.append(
+                    {
+                        "id": svc["id"],
+                        "name": svc["name"],
+                        "avg_service_minutes": avg_mins,
+                        "status": svc["status"],
+                        "queue_length": queue_length,
+                        "current_token": serving_row["token_no"] if serving_row else None,
+                        "estimated_wait_minutes": (queue_length + has_serving) * avg_mins,
+                    }
+                )
+        return jsonify({"services": result, "date": today})
+
+    @app.get("/api/tokens")
+    @require_user
+    def list_my_tokens(actor: dict[str, Any]) -> Any:
+        today = today_str()
+        with db.transaction(write=False) as tx:
+            rows = tx.query_all(
+                "SELECT * FROM tokens "
+                "WHERE user_id = %s AND (token_date = %s OR status IN ('waiting', 'serving')) "
+                "ORDER BY CASE WHEN status IN ('serving', 'waiting') THEN 0 ELSE 1 END, "
+                "created_at DESC, id DESC",
+                (actor["id"], today),
+            )
+            services_map = {
+                s["id"]: s
+                for s in tx.query_all(
+                    "SELECT id, name, avg_service_minutes, status FROM services"
+                )
+            }
+            tokens = [
+                _compute_token_view(tx, row, services_map.get(row["service_id"]))
+                for row in rows
+            ]
+        return jsonify({"tokens": tokens})
+
+    @app.post("/api/tokens")
+    @require_user
+    def create_token(actor: dict[str, Any]) -> Any:
+        data = request.get_json(silent=True) or {}
+        try:
+            service_id = int(data.get("service_id"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "A valid service_id is required."}), 400
+
+        today = today_str()
+        now = now_str()
+
+        with db.transaction(write=True) as tx:
+            service = tx.lock_service_row(service_id)
+            if not service:
+                return jsonify({"error": "Selected service was not found."}), 404
+            if service["status"] != "active":
+                return jsonify(
+                    {
+                        "error": f"'{service['name']}' is currently paused. New tokens are disabled."
+                    }
+                ), 400
+
+            active_existing = tx.query_one(
+                "SELECT id, token_no, status FROM tokens "
+                "WHERE user_id = %s AND service_id = %s AND status IN ('waiting', 'serving') "
+                "LIMIT 1",
+                (actor["id"], service_id),
+            )
+            if active_existing:
+                return jsonify(
+                    {
+                        "error": (
+                            f"You already have an active token (#{active_existing['token_no']}) "
+                            f"for {service['name']}."
+                        ),
+                        "existing_token_id": active_existing["id"],
+                    }
+                ), 409
+
+            max_row = tx.query_one(
+                "SELECT MAX(token_no) AS max_no FROM tokens "
+                "WHERE service_id = %s AND token_date = %s",
+                (service_id, today),
+            )
+            next_no = (int(max_row["max_no"]) if max_row and max_row["max_no"] is not None else 0) + 1
+
+            token_id = tx.execute(
+                "INSERT INTO tokens "
+                "(token_no, token_date, user_id, service_id, status, created_at) "
+                "VALUES (%s, %s, %s, %s, 'waiting', %s)",
+                (next_no, today, actor["id"], service_id, now),
+            )
+            created_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            token_view = _compute_token_view(tx, created_row, service)
+
+        return jsonify({"token": token_view}), 201
+
+    @app.get("/api/tokens/<int:token_id>")
+    @require_user
+    def get_token(actor: dict[str, Any], token_id: int) -> Any:
+        with db.transaction(write=False) as tx:
+            token_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            if not token_row:
+                return jsonify({"error": "Token not found."}), 404
+            if token_row["user_id"] != actor["id"]:
+                return jsonify({"error": "Forbidden: you do not own this token."}), 403
+            token_view = _compute_token_view(tx, token_row)
+        return jsonify({"token": token_view})
+
+    @app.delete("/api/tokens/<int:token_id>")
+    @require_user
+    def cancel_token(actor: dict[str, Any], token_id: int) -> Any:
+        now = now_str()
+        with db.transaction(write=True) as tx:
+            token_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            if not token_row:
+                return jsonify({"error": "Token not found."}), 404
+            if token_row["user_id"] != actor["id"]:
+                return jsonify({"error": "Forbidden: you do not own this token."}), 403
+            if token_row["status"] not in ("waiting", "serving"):
+                return jsonify(
+                    {"error": f"Token cannot be cancelled when status is '{token_row['status']}'."}
+                ), 400
+
+            tx.execute(
+                "UPDATE tokens SET status = 'cancelled', completed_at = %s WHERE id = %s",
+                (now, token_id),
+            )
+            updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            token_view = _compute_token_view(tx, updated)
+        return jsonify({"token": token_view, "message": "Token cancelled."})
+
+    # ------------------------------------------------------------------
+    # Admin Queue & Service Management endpoints
+    # ------------------------------------------------------------------
+    @app.get("/api/admin/queues")
+    @require_admin
+    def admin_queues(_actor: dict[str, Any]) -> Any:
+        today = today_str()
+        with db.transaction(write=False) as tx:
+            services = tx.query_all(
+                "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
+            )
+            queues = []
+            for svc in services:
+                rows = tx.query_all(
+                    "SELECT t.*, u.name AS user_name, u.phone_email AS user_contact "
+                    "FROM tokens t JOIN users u ON u.id = t.user_id "
+                    "WHERE t.service_id = %s AND t.token_date = %s "
+                    "ORDER BY t.token_no ASC",
+                    (svc["id"], today),
+                )
+                serving = None
+                waiting = []
+                recent = []
+                for r in rows:
+                    item = {
+                        "id": r["id"],
+                        "token_no": r["token_no"],
+                        "token_date": serialize_dt(r["token_date"]),
+                        "user_id": r["user_id"],
+                        "user_name": r["user_name"],
+                        "user_contact": r["user_contact"],
+                        "service_id": r["service_id"],
+                        "status": r["status"],
+                        "created_at": serialize_dt(r["created_at"]),
+                        "served_at": serialize_dt(r["served_at"]),
+                        "completed_at": serialize_dt(r["completed_at"]),
+                    }
+                    if r["status"] == "serving" and serving is None:
+                        serving = item
+                    elif r["status"] == "waiting":
+                        waiting.append(item)
+                    else:
+                        recent.append(item)
+
+                queues.append(
+                    {
+                        "id": svc["id"],
+                        "name": svc["name"],
+                        "avg_service_minutes": int(svc["avg_service_minutes"]),
+                        "status": svc["status"],
+                        "serving_token": serving,
+                        "waiting_tokens": waiting,
+                        "waiting_count": len(waiting),
+                        "recent_tokens": list(reversed(recent[-8:])),
+                    }
+                )
+        return jsonify({"queues": queues, "date": today})
+
+    @app.post("/api/admin/services/<int:service_id>/next")
+    @require_admin
+    def admin_call_next(_actor: dict[str, Any], service_id: int) -> Any:
+        today = today_str()
+        now = now_str()
+        with db.transaction(write=True) as tx:
+            service = tx.lock_service_row(service_id)
+            if not service:
+                return jsonify({"error": "Service not found."}), 404
+
+            current_serving = tx.query_one(
+                "SELECT * FROM tokens "
+                "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
+                "ORDER BY token_no ASC LIMIT 1",
+                (service_id, today),
+            )
+            completed_token = None
+            if current_serving:
+                tx.execute(
+                    "UPDATE tokens SET status = 'completed', completed_at = %s WHERE id = %s",
+                    (now, current_serving["id"]),
+                )
+                completed_row = tx.query_one(
+                    "SELECT * FROM tokens WHERE id = %s", (current_serving["id"],)
+                )
+                completed_token = _compute_token_view(tx, completed_row, service)
+
+            next_waiting = tx.query_one(
+                "SELECT * FROM tokens "
+                "WHERE service_id = %s AND token_date = %s AND status = 'waiting' "
+                "ORDER BY token_no ASC LIMIT 1",
+                (service_id, today),
+            )
+            serving_token = None
+            if next_waiting:
+                tx.execute(
+                    "UPDATE tokens SET status = 'serving', served_at = %s WHERE id = %s",
+                    (now, next_waiting["id"]),
+                )
+                serving_row = tx.query_one(
+                    "SELECT * FROM tokens WHERE id = %s", (next_waiting["id"],)
+                )
+                serving_token = _compute_token_view(tx, serving_row, service)
+
+        if not serving_token and not completed_token:
+            message = f"No waiting tokens in {service['name']}."
+        elif serving_token:
+            message = f"Now serving token #{serving_token['token_no']} for {service['name']}."
+        else:
+            message = f"Completed token #{completed_token['token_no']}. Queue is now empty."
+
+        return jsonify(
+            {
+                "service_id": service_id,
+                "completed_token": completed_token,
+                "serving_token": serving_token,
+                "message": message,
+            }
+        )
+
+    @app.patch("/api/admin/tokens/<int:token_id>")
+    @require_admin
+    def admin_update_token(_actor: dict[str, Any], token_id: int) -> Any:
+        data = request.get_json(silent=True) or {}
+        action = str(data.get("action") or data.get("status") or "").strip().lower()
+        target_map = {
+            "complete": "completed",
+            "completed": "completed",
+            "skip": "skipped",
+            "skipped": "skipped",
+        }
+        target_status = target_map.get(action)
+        if not target_status:
+            return jsonify({"error": "Action must be 'complete' or 'skip'."}), 400
+
+        now = now_str()
+        with db.transaction(write=True) as tx:
+            token_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            if not token_row:
+                return jsonify({"error": "Token not found."}), 404
+            if token_row["status"] not in ("waiting", "serving"):
+                return jsonify(
+                    {
+                        "error": (
+                            f"Token #{token_row['token_no']} is already '{token_row['status']}'."
+                        )
+                    }
+                ), 400
+
+            served_at = token_row["served_at"]
+            if target_status == "completed" and not served_at:
+                served_at = now
+
+            tx.execute(
+                "UPDATE tokens SET status = %s, served_at = %s, completed_at = %s WHERE id = %s",
+                (target_status, served_at, now, token_id),
+            )
+            updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
+            token_view = _compute_token_view(tx, updated)
+
+        return jsonify({"token": token_view, "message": f"Token marked {target_status}."})
+
+    @app.patch("/api/admin/services/<int:service_id>")
+    @require_admin
+    def admin_update_service(_actor: dict[str, Any], service_id: int) -> Any:
+        data = request.get_json(silent=True) or {}
+        new_status = data.get("status")
+        new_avg = data.get("avg_service_minutes")
+
+        if new_status is None and new_avg is None:
+            return jsonify(
+                {"error": "Provide 'status' ('active'/'paused') or 'avg_service_minutes'."}
+            ), 400
+
+        if new_status is not None and new_status not in ("active", "paused"):
+            return jsonify({"error": "Status must be 'active' or 'paused'."}), 400
+
+        parsed_avg = None
+        if new_avg is not None:
+            try:
+                parsed_avg = int(new_avg)
+            except (TypeError, ValueError):
+                return jsonify({"error": "avg_service_minutes must be an integer."}), 400
+            if parsed_avg < 1 or parsed_avg > 240:
+                return jsonify(
+                    {"error": "avg_service_minutes must be between 1 and 240."}
+                ), 400
+
+        with db.transaction(write=True) as tx:
+            service = tx.lock_service_row(service_id)
+            if not service:
+                return jsonify({"error": "Service not found."}), 404
+
+            final_status = new_status if new_status is not None else service["status"]
+            final_avg = parsed_avg if parsed_avg is not None else int(service["avg_service_minutes"])
+
+            tx.execute(
+                "UPDATE services SET status = %s, avg_service_minutes = %s WHERE id = %s",
+                (final_status, final_avg, service_id),
+            )
+            updated = tx.query_one(
+                "SELECT id, name, avg_service_minutes, status FROM services WHERE id = %s",
+                (service_id,),
+            )
+
+        return jsonify({"service": updated, "message": "Service updated."})
+
+    @app.post("/api/admin/services/<int:service_id>/reset")
+    @require_admin
+    def admin_reset_service(_actor: dict[str, Any], service_id: int) -> Any:
+        today = today_str()
+        now = now_str()
+        with db.transaction(write=True) as tx:
+            service = tx.lock_service_row(service_id)
+            if not service:
+                return jsonify({"error": "Service not found."}), 404
+
+            cancelled_count = tx.rowcount_execute(
+                "UPDATE tokens SET status = 'cancelled', completed_at = %s "
+                "WHERE service_id = %s AND token_date = %s AND status IN ('waiting', 'serving')",
+                (now, service_id, today),
+            )
+
+        return jsonify(
+            {
+                "service_id": service_id,
+                "cancelled_count": cancelled_count,
+                "message": (
+                    f"Reset {service['name']}: {cancelled_count} active token(s) marked cancelled."
+                ),
+            }
+        )
+
+    @app.get("/api/admin/reports")
+    @require_admin
+    def admin_reports(_actor: dict[str, Any]) -> Any:
+        target_date = request.args.get("date", today_str()).strip()
+        try:
+            date.fromisoformat(target_date)
+        except ValueError:
+            return jsonify({"error": "Invalid date format. Use YYYY-MM-DD."}), 400
+
+        with db.transaction(write=False) as tx:
+            services = tx.query_all(
+                "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
+            )
+            rows = tx.query_all(
+                "SELECT * FROM tokens WHERE token_date = %s",
+                (target_date,),
+            )
+
+        by_service: dict[int, dict[str, Any]] = {
+            s["id"]: {
+                "service_id": s["id"],
+                "service_name": s["name"],
+                "configured_avg_minutes": int(s["avg_service_minutes"]),
+                "tokens_served": 0,
+                "tokens_waiting": 0,
+                "tokens_serving": 0,
+                "tokens_cancelled": 0,
+                "tokens_skipped": 0,
+                "total_tokens": 0,
+                "_wait_samples": [],
+                "_service_samples": [],
+            }
+            for s in services
+        }
+
+        all_waits: list[float] = []
+        all_service_durations: list[float] = []
+
+        for r in rows:
+            bucket = by_service.get(r["service_id"])
+            if not bucket:
+                continue
+            bucket["total_tokens"] += 1
+            st = r["status"]
+            if st == "completed":
+                bucket["tokens_served"] += 1
+            elif st == "waiting":
+                bucket["tokens_waiting"] += 1
+            elif st == "serving":
+                bucket["tokens_serving"] += 1
+            elif st == "cancelled":
+                bucket["tokens_cancelled"] += 1
+            elif st == "skipped":
+                bucket["tokens_skipped"] += 1
+
+            created = parse_dt(r["created_at"])
+            served = parse_dt(r["served_at"])
+            completed = parse_dt(r["completed_at"])
+
+            if created and served:
+                wait_mins = max(0.0, (served - created).total_seconds() / 60.0)
+                bucket["_wait_samples"].append(wait_mins)
+                all_waits.append(wait_mins)
+
+            if st == "completed" and served and completed:
+                svc_mins = max(0.0, (completed - served).total_seconds() / 60.0)
+                bucket["_service_samples"].append(svc_mins)
+                all_service_durations.append(svc_mins)
+
+        per_service = []
+        totals = {
+            "tokens_served": 0,
+            "tokens_waiting": 0,
+            "tokens_serving": 0,
+            "tokens_cancelled": 0,
+            "tokens_skipped": 0,
+            "total_tokens": 0,
+        }
+
+        for bucket in by_service.values():
+            for key in totals:
+                totals[key] += bucket[key]
+            waits = bucket.pop("_wait_samples")
+            svcs = bucket.pop("_service_samples")
+            bucket["average_wait_minutes"] = round(sum(waits) / len(waits), 1) if waits else 0.0
+            bucket["average_service_minutes"] = round(sum(svcs) / len(svcs), 1) if svcs else 0.0
+            per_service.append(bucket)
+
+        totals["average_wait_minutes"] = (
+            round(sum(all_waits) / len(all_waits), 1) if all_waits else 0.0
+        )
+        totals["average_service_minutes"] = (
+            round(sum(all_service_durations) / len(all_service_durations), 1)
+            if all_service_durations
+            else 0.0
+        )
+
+        return jsonify(
+            {
+                "date": target_date,
+                "summary": totals,
+                "services": per_service,
+            }
+        )
+
+    return app
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    application = create_app()
+    host = os.environ.get("FLASK_HOST", "127.0.0.1")
+    port = int(os.environ.get("FLASK_PORT", "5000"))
+    application.run(host=host, port=port, debug=os.environ.get("FLASK_DEBUG", "0") == "1")
