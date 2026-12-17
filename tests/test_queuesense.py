@@ -373,3 +373,47 @@ def test_ten_concurrent_token_requests_unique_and_fast(app, client):
     assert sorted(r.get_json()["token"]["token_no"] for r in responses) == list(range(1, 11))
 
 
+def test_postgres_url_parsing_and_transaction_context():
+    from db import TransactionContext, parse_postgres_url
+
+    parsed = parse_postgres_url(
+        "postgresql://postgres.proj:p%40ss%23word@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require"
+    )
+    assert parsed["user"] == "postgres.proj"
+    assert parsed["password"] == "p@ss#word"
+    assert parsed["host"] == "aws-0-ap-south-1.pooler.supabase.com"
+    assert parsed["port"] == 6543
+    assert parsed["database"] == "postgres"
+    assert parsed["ssl_context"] is not None
+
+    executed = []
+
+    class FakeCursor:
+        description = [("id",), ("name",)]
+
+        def execute(self, sql, params):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            if "RETURNING id" in executed[-1][0]:
+                return (42,)
+            return (1, "General Inquiry")
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+    tx = TransactionContext(FakeConn(), "postgres")
+    new_id = tx.insert("INSERT INTO users (name) VALUES (%s)", ("Alice",))
+    assert new_id == 42
+    assert executed[-1][0].endswith("RETURNING id")
+
+    row = tx.lock_service_row(1)
+    assert row == {"id": 1, "name": "General Inquiry"}
+    assert executed[-1][0].endswith("FOR UPDATE")
+
+
+

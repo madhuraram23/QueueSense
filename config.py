@@ -11,12 +11,22 @@ class Config:
 
     IS_VERCEL = bool(os.environ.get("VERCEL"))
 
-    # Database mode: "auto" (try MySQL first, fall back to SQLite), "mysql", or "sqlite"
-    _default_backend = (
-        "sqlite"
-        if (IS_VERCEL and not os.environ.get("MYSQL_HOST"))
-        else "auto"
-    )
+    # PostgreSQL / Supabase connection URL (e.g. postgresql://user:pass@host:5432/postgres)
+    DATABASE_URL = (
+        os.environ.get("DATABASE_URL")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("POSTGRES_URL_NON_POOLING")
+        or ""
+    ).strip()
+
+    # Database mode: "auto" (Postgres if DATABASE_URL set, else MySQL, else SQLite),
+    # or explicitly "postgres", "mysql", or "sqlite"
+    if DATABASE_URL:
+        _default_backend = "postgres"
+    elif IS_VERCEL and not os.environ.get("MYSQL_HOST"):
+        _default_backend = "sqlite"
+    else:
+        _default_backend = "auto"
     DB_BACKEND = os.environ.get("QUEUESENSE_DB_BACKEND", _default_backend).lower()
 
     # MySQL configuration

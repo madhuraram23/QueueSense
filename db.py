@@ -1,4 +1,4 @@
-"""Database abstraction supporting MySQL (primary) and SQLite (local fallback)."""
+"""Database abstraction supporting PostgreSQL (Supabase), MySQL, and SQLite."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import logging
 import os
 import queue
 import sqlite3
+import ssl
 import threading
 from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Any, Iterator
+from urllib.parse import parse_qs, unquote, urlparse
 
 from werkzeug.security import generate_password_hash
 
@@ -23,6 +25,11 @@ except ImportError:  # pragma: no cover - optional if mysql-connector is absent
     mysql = None
     MySQLError = Exception
     mysql_pooling = None
+
+try:
+    import pg8000.dbapi as pg8000_dbapi
+except ImportError:  # pragma: no cover - optional if pg8000 is absent
+    pg8000_dbapi = None
 
 
 MYSQL_DDL_STATEMENTS = [
@@ -124,6 +131,57 @@ SQLITE_DDL_STATEMENTS = [
     """,
 ]
 
+POSTGRES_DDL_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      phone_email VARCHAR(191) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NULL,
+      created_at TIMESTAMP NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS admins (
+      id SERIAL PRIMARY KEY,
+      username VARCHAR(80) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS services (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(120) NOT NULL UNIQUE,
+      avg_service_minutes INTEGER NOT NULL DEFAULT 5,
+      status VARCHAR(16) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tokens (
+      id SERIAL PRIMARY KEY,
+      token_no INTEGER NOT NULL,
+      token_date DATE NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+      status VARCHAR(16) NOT NULL DEFAULT 'waiting'
+        CHECK (status IN ('waiting', 'serving', 'completed', 'cancelled', 'skipped')),
+      created_at TIMESTAMP NOT NULL,
+      served_at TIMESTAMP NULL,
+      completed_at TIMESTAMP NULL,
+      UNIQUE (service_id, token_date, token_no)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_tokens_service_date_status
+      ON tokens (service_id, token_date, status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_tokens_user_service_status
+      ON tokens (user_id, service_id, status)
+    """,
+]
+
 DEFAULT_SERVICES = [
     ("General Inquiry", 5, "active"),
     ("Account Services", 8, "active"),
@@ -172,12 +230,18 @@ class TransactionContext:
             return sql.replace("%s", "?")
         return sql
 
+    def _row_to_dict(self, cur: Any, row: Any) -> dict[str, Any]:
+        if self.backend == "postgres":
+            cols = [col[0] for col in cur.description]
+            return dict(zip(cols, row))
+        return dict(row)
+
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         cur = self._cursor()
         try:
             cur.execute(self._prepare(sql), params)
             row = cur.fetchone()
-            return dict(row) if row is not None else None
+            return self._row_to_dict(cur, row) if row is not None else None
         finally:
             cur.close()
 
@@ -186,7 +250,7 @@ class TransactionContext:
         try:
             cur.execute(self._prepare(sql), params)
             rows = cur.fetchall()
-            return [dict(r) for r in rows]
+            return [self._row_to_dict(cur, r) for r in rows]
         finally:
             cur.close()
 
@@ -194,7 +258,20 @@ class TransactionContext:
         cur = self._cursor()
         try:
             cur.execute(self._prepare(sql), params)
-            return cur.lastrowid if cur.lastrowid is not None else 0
+            return int(cur.lastrowid) if getattr(cur, "lastrowid", None) is not None else 0
+        finally:
+            cur.close()
+
+    def insert(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        """Execute an INSERT statement and return the generated integer primary key."""
+        cur = self._cursor()
+        try:
+            if self.backend == "postgres":
+                cur.execute(f"{sql} RETURNING id", params)
+                row = cur.fetchone()
+                return int(row[0]) if row else 0
+            cur.execute(self._prepare(sql), params)
+            return int(cur.lastrowid) if cur.lastrowid is not None else 0
         finally:
             cur.close()
 
@@ -207,9 +284,9 @@ class TransactionContext:
             cur.close()
 
     def lock_service_row(self, service_id: int) -> dict[str, Any] | None:
-        """Fetch service row with a row-level write lock in MySQL (SQLite uses BEGIN IMMEDIATE)."""
+        """Fetch service row with a row-level write lock on MySQL/Postgres."""
         sql = "SELECT id, name, avg_service_minutes, status FROM services WHERE id = %s"
-        if self.backend == "mysql":
+        if self.backend in ("mysql", "postgres"):
             sql += " FOR UPDATE"
         return self.query_one(sql, (service_id,))
 
@@ -217,6 +294,26 @@ class TransactionContext:
         if self.backend == "mysql":
             return self.conn.cursor(dictionary=True)
         return self.conn.cursor()
+
+
+def parse_postgres_url(database_url: str) -> dict[str, Any]:
+    """Parse a PostgreSQL / Supabase connection URL into pg8000 connect kwargs."""
+    parsed = urlparse(database_url)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        raise ValueError("DATABASE_URL must start with postgres:// or postgresql://")
+    qs = parse_qs(parsed.query)
+    sslmode = (qs.get("sslmode") or [""])[0].lower()
+    use_ssl = sslmode != "disable"
+    ssl_context = ssl.create_default_context() if use_ssl else None
+    return {
+        "user": unquote(parsed.username or "postgres"),
+        "password": unquote(parsed.password or ""),
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 5432,
+        "database": (parsed.path or "/postgres").lstrip("/") or "postgres",
+        "ssl_context": ssl_context,
+        "timeout": 10,
+    }
 
 
 class Database:
@@ -227,8 +324,23 @@ class Database:
         self.backend = self._resolve_backend()
         self._sqlite_lock = threading.RLock()
         self._sqlite_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=12)
+        self._pg_pool: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=8)
+        self._pg_params = (
+            parse_postgres_url(self.config.DATABASE_URL)
+            if self.backend == "postgres"
+            else None
+        )
         self._mysql_pool = self._create_mysql_pool() if self.backend == "mysql" else None
         self.init_schema_and_seed()
+
+    def today_param(self) -> Any:
+        return date.today() if self.backend == "postgres" else today_str()
+
+    def now_param(self) -> Any:
+        return datetime.now().replace(microsecond=0) if self.backend == "postgres" else now_str()
+
+    def date_param(self, iso_date: str) -> Any:
+        return date.fromisoformat(iso_date) if self.backend == "postgres" else iso_date
 
     def _create_mysql_pool(self) -> Any:  # pragma: no cover - depends on external MySQL daemon
         return mysql_pooling.MySQLConnectionPool(
@@ -247,6 +359,15 @@ class Database:
         requested = getattr(self.config, "DB_BACKEND", "auto")
         if requested == "sqlite":
             return "sqlite"
+
+        if requested == "postgres" or (
+            requested == "auto" and getattr(self.config, "DATABASE_URL", "")
+        ):
+            if pg8000_dbapi is None:
+                raise RuntimeError("pg8000 is required when using PostgreSQL / Supabase.")
+            if not getattr(self.config, "DATABASE_URL", ""):
+                raise RuntimeError("DATABASE_URL is required when DB_BACKEND='postgres'.")
+            return "postgres"
 
         if mysql is None:
             if requested == "mysql":
@@ -292,6 +413,12 @@ class Database:
             return False
 
     def _connect(self) -> Any:
+        if self.backend == "postgres":
+            try:
+                return self._pg_pool.get_nowait()
+            except queue.Empty:
+                return pg8000_dbapi.connect(**self._pg_params)
+
         if self.backend == "mysql":
             if self._mysql_pool is not None:
                 return self._mysql_pool.get_connection()
@@ -323,10 +450,10 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
-    def _release_sqlite(self, conn: sqlite3.Connection, healthy: bool) -> None:
+    def _release_pooled(self, pool: queue.LifoQueue[Any], conn: Any, healthy: bool) -> None:
         if healthy:
             try:
-                self._sqlite_pool.put_nowait(conn)
+                pool.put_nowait(conn)
                 return
             except queue.Full:
                 pass
@@ -357,9 +484,25 @@ class Database:
                     pass
                 raise
             finally:
-                self._release_sqlite(conn, healthy)
+                self._release_pooled(self._sqlite_pool, conn, healthy)
                 if lock is not None:
                     lock.release()
+        elif self.backend == "postgres":
+            conn = self._connect()
+            healthy = True
+            try:
+                ctx = TransactionContext(conn, "postgres")
+                yield ctx
+                conn.commit()
+            except Exception:
+                healthy = False
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._release_pooled(self._pg_pool, conn, healthy)
         else:
             conn = self._connect()
             try:
@@ -384,9 +527,16 @@ class Database:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA synchronous = NORMAL")
             finally:
-                self._release_sqlite(conn, True)
+                self._release_pooled(self._sqlite_pool, conn, True)
 
-        statements = MYSQL_DDL_STATEMENTS if self.backend == "mysql" else SQLITE_DDL_STATEMENTS
+        if self.backend == "postgres":
+            statements = POSTGRES_DDL_STATEMENTS
+        elif self.backend == "mysql":
+            statements = MYSQL_DDL_STATEMENTS
+        else:
+            statements = SQLITE_DDL_STATEMENTS
+
+        created_ts = self.now_param()
         with self.transaction(write=True) as tx:
             for stmt in statements:
                 tx.execute(stmt)
@@ -398,7 +548,7 @@ class Database:
                     (
                         self.config.DEFAULT_ADMIN_USERNAME,
                         generate_password_hash(self.config.DEFAULT_ADMIN_PASSWORD),
-                        now_str(),
+                        created_ts,
                     ),
                 )
 

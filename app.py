@@ -53,7 +53,8 @@ def _compute_token_view(
         )
 
     service_id = token_row["service_id"]
-    t_date = serialize_dt(token_row["token_date"])
+    t_date_param = token_row["token_date"]
+    t_date = serialize_dt(t_date_param)
 
     stats_row = tx.query_one(
         "SELECT "
@@ -62,7 +63,7 @@ def _compute_token_view(
         "THEN 1 ELSE 0 END), 0) AS people_ahead "
         "FROM tokens "
         "WHERE service_id = %s AND token_date = %s AND status IN ('waiting', 'serving')",
-        (token_row["token_no"], service_id, t_date),
+        (token_row["token_no"], service_id, t_date_param),
     )
     current_token = stats_row["current_token"] if stats_row else None
 
@@ -327,10 +328,10 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 status_code = 200
             else:
                 pw_hash = generate_password_hash(password) if password else None
-                user_id = tx.execute(
+                user_id = tx.insert(
                     "INSERT INTO users (name, phone_email, password_hash, created_at) "
                     "VALUES (%s, %s, %s, %s)",
-                    (name, contact, pw_hash, now_str()),
+                    (name, contact, pw_hash, db.now_param()),
                 )
                 status_code = 201
 
@@ -384,10 +385,10 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 if name and not password:
                     if len(name) < 2 or len(name) > 120:
                         return jsonify({"error": "Name must be between 2 and 120 characters."}), 400
-                    user_id = tx.execute(
+                    user_id = tx.insert(
                         "INSERT INTO users (name, phone_email, password_hash, created_at) "
                         "VALUES (%s, %s, %s, %s)",
-                        (name, contact, None, now_str()),
+                        (name, contact, None, db.now_param()),
                     )
                     token = issue_auth_token("user", user_id)
                     return jsonify(
@@ -471,6 +472,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @app.get("/api/services")
     def list_services() -> Any:
         today = today_str()
+        today_db = db.today_param()
         with db.transaction(write=False) as tx:
             rows = tx.query_all(
                 "SELECT s.id, s.name, s.avg_service_minutes, s.status, "
@@ -482,7 +484,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 "  ON t.service_id = s.id AND t.token_date = %s AND t.status IN ('waiting', 'serving') "
                 "GROUP BY s.id, s.name, s.avg_service_minutes, s.status "
                 "ORDER BY s.id ASC",
-                (today,),
+                (today_db,),
             )
             result = []
             for svc in rows:
@@ -505,14 +507,14 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @app.get("/api/tokens")
     @require_user
     def list_my_tokens(actor: dict[str, Any]) -> Any:
-        today = today_str()
+        today_db = db.today_param()
         with db.transaction(write=False) as tx:
             rows = tx.query_all(
                 "SELECT * FROM tokens "
                 "WHERE user_id = %s AND (token_date = %s OR status IN ('waiting', 'serving')) "
                 "ORDER BY CASE WHEN status IN ('serving', 'waiting') THEN 0 ELSE 1 END, "
                 "created_at DESC, id DESC",
-                (actor["id"], today),
+                (actor["id"], today_db),
             )
             services_map = {
                 s["id"]: s
@@ -535,8 +537,8 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
         except (TypeError, ValueError):
             return jsonify({"error": "A valid service_id is required."}), 400
 
-        today = today_str()
-        now = now_str()
+        today_db = db.today_param()
+        now_db = db.now_param()
 
         with db.transaction(write=True) as tx:
             service = tx.lock_service_row(service_id)
@@ -569,15 +571,15 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             max_row = tx.query_one(
                 "SELECT MAX(token_no) AS max_no FROM tokens "
                 "WHERE service_id = %s AND token_date = %s",
-                (service_id, today),
+                (service_id, today_db),
             )
             next_no = (int(max_row["max_no"]) if max_row and max_row["max_no"] is not None else 0) + 1
 
-            token_id = tx.execute(
+            token_id = tx.insert(
                 "INSERT INTO tokens "
                 "(token_no, token_date, user_id, service_id, status, created_at) "
                 "VALUES (%s, %s, %s, %s, 'waiting', %s)",
-                (next_no, today, actor["id"], service_id, now),
+                (next_no, today_db, actor["id"], service_id, now_db),
             )
             created_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, created_row, service)
@@ -600,7 +602,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @app.delete("/api/tokens/<int:token_id>")
     @require_user
     def cancel_token(actor: dict[str, Any], token_id: int) -> Any:
-        now = now_str()
+        now_db = db.now_param()
         with db.transaction(write=True) as tx:
             token_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             if not token_row:
@@ -614,7 +616,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
 
             tx.execute(
                 "UPDATE tokens SET status = 'cancelled', completed_at = %s WHERE id = %s",
-                (now, token_id),
+                (now_db, token_id),
             )
             updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, updated)
@@ -629,6 +631,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @require_admin
     def admin_queues(_actor: dict[str, Any]) -> Any:
         today = today_str()
+        today_db = db.today_param()
         with db.transaction(write=False) as tx:
             services = tx.query_all(
                 "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
@@ -640,7 +643,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                     "FROM tokens t JOIN users u ON u.id = t.user_id "
                     "WHERE t.service_id = %s AND t.token_date = %s "
                     "ORDER BY t.token_no ASC",
-                    (svc["id"], today),
+                    (svc["id"], today_db),
                 )
                 serving = None
                 waiting = []
@@ -683,8 +686,8 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @app.post("/api/admin/services/<int:service_id>/next")
     @require_admin
     def admin_call_next(_actor: dict[str, Any], service_id: int) -> Any:
-        today = today_str()
-        now = now_str()
+        today_db = db.today_param()
+        now_db = db.now_param()
         with db.transaction(write=True) as tx:
             service = tx.lock_service_row(service_id)
             if not service:
@@ -694,13 +697,13 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 "SELECT * FROM tokens "
                 "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
                 "ORDER BY token_no ASC LIMIT 1",
-                (service_id, today),
+                (service_id, today_db),
             )
             completed_token = None
             if current_serving:
                 tx.execute(
                     "UPDATE tokens SET status = 'completed', completed_at = %s WHERE id = %s",
-                    (now, current_serving["id"]),
+                    (now_db, current_serving["id"]),
                 )
                 completed_row = tx.query_one(
                     "SELECT * FROM tokens WHERE id = %s", (current_serving["id"],)
@@ -711,13 +714,13 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 "SELECT * FROM tokens "
                 "WHERE service_id = %s AND token_date = %s AND status = 'waiting' "
                 "ORDER BY token_no ASC LIMIT 1",
-                (service_id, today),
+                (service_id, today_db),
             )
             serving_token = None
             if next_waiting:
                 tx.execute(
                     "UPDATE tokens SET status = 'serving', served_at = %s WHERE id = %s",
-                    (now, next_waiting["id"]),
+                    (now_db, next_waiting["id"]),
                 )
                 serving_row = tx.query_one(
                     "SELECT * FROM tokens WHERE id = %s", (next_waiting["id"],)
@@ -756,7 +759,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
         if not target_status:
             return jsonify({"error": "Action must be 'complete' or 'skip'."}), 400
 
-        now = now_str()
+        now_db = db.now_param()
         with db.transaction(write=True) as tx:
             token_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             if not token_row:
@@ -772,11 +775,11 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
 
             served_at = token_row["served_at"]
             if target_status == "completed" and not served_at:
-                served_at = now
+                served_at = now_db
 
             tx.execute(
                 "UPDATE tokens SET status = %s, served_at = %s, completed_at = %s WHERE id = %s",
-                (target_status, served_at, now, token_id),
+                (target_status, served_at, now_db, token_id),
             )
             updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, updated)
@@ -833,8 +836,8 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     @app.post("/api/admin/services/<int:service_id>/reset")
     @require_admin
     def admin_reset_service(_actor: dict[str, Any], service_id: int) -> Any:
-        today = today_str()
-        now = now_str()
+        today_db = db.today_param()
+        now_db = db.now_param()
         with db.transaction(write=True) as tx:
             service = tx.lock_service_row(service_id)
             if not service:
@@ -843,7 +846,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             cancelled_count = tx.rowcount_execute(
                 "UPDATE tokens SET status = 'cancelled', completed_at = %s "
                 "WHERE service_id = %s AND token_date = %s AND status IN ('waiting', 'serving')",
-                (now, service_id, today),
+                (now_db, service_id, today_db),
             )
 
         broker.publish("queue_reset", service_id)
@@ -862,7 +865,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     def admin_reports(_actor: dict[str, Any]) -> Any:
         target_date = request.args.get("date", today_str()).strip()
         try:
-            date.fromisoformat(target_date)
+            date_db = db.date_param(target_date)
         except ValueError:
             return jsonify({"error": "Invalid date format. Use YYYY-MM-DD."}), 400
 
@@ -872,7 +875,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             )
             rows = tx.query_all(
                 "SELECT * FROM tokens WHERE token_date = %s",
-                (target_date,),
+                (date_db,),
             )
 
         by_service: dict[int, dict[str, Any]] = {
