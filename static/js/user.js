@@ -9,6 +9,7 @@ const state = {
   eventSource: null,
   refreshing: false,
   pendingRefresh: false,
+  lastRefreshAt: 0,
 };
 
 const els = {
@@ -382,11 +383,19 @@ async function refreshAll() {
     showBanner("alert-banner", `Unable to reach server: ${err.message}`, "error");
   } finally {
     state.refreshing = false;
+    state.lastRefreshAt = Date.now();
     if (state.pendingRefresh) {
       state.pendingRefresh = false;
       refreshAll();
     }
   }
+}
+
+function scheduleRealtimeRefresh() {
+  if (Date.now() - state.lastRefreshAt < 250) {
+    return;
+  }
+  refreshAll();
 }
 
 async function init() {
@@ -402,7 +411,7 @@ async function init() {
   await refreshAll();
 
   state.eventSource = subscribeQueueUpdates(
-    () => refreshAll(),
+    scheduleRealtimeRefresh,
     (mode) => setLiveIndicator("live-indicator", mode)
   );
   state.pollTimer = window.setInterval(refreshAll, POLL_INTERVAL_MS);

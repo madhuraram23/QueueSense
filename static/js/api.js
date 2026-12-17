@@ -1,21 +1,25 @@
 /** Shared API client and UI helpers for QueueSense. */
 
 const API_BASE = window.QUEUESENSE_API_BASE || "";
-const POLL_INTERVAL_MS = 5000;
+const IS_SERVERLESS_HOST = window.location.hostname.endsWith(".vercel.app");
+const POLL_INTERVAL_MS = IS_SERVERLESS_HOST ? 2500 : 5000;
 
 function getTokenKey(role) {
   return role === "admin" ? "queuesense_admin_token" : "queuesense_user_token";
 }
 
 function getStoredAuthToken(role) {
-  return localStorage.getItem(getTokenKey(role)) || "";
+  const key = getTokenKey(role);
+  return sessionStorage.getItem(key) || "";
 }
 
 function setStoredAuthToken(role, token) {
+  const key = getTokenKey(role);
+  localStorage.removeItem(key);
   if (token) {
-    localStorage.setItem(getTokenKey(role), token);
+    sessionStorage.setItem(key, token);
   } else {
-    localStorage.removeItem(getTokenKey(role));
+    sessionStorage.removeItem(key);
   }
 }
 
@@ -87,7 +91,7 @@ function setLiveIndicator(elementId, mode) {
 }
 
 function subscribeQueueUpdates(onUpdate, onModeChange) {
-  if (typeof window.EventSource !== "function") {
+  if (IS_SERVERLESS_HOST || typeof window.EventSource !== "function") {
     if (onModeChange) onModeChange("polling");
     return null;
   }

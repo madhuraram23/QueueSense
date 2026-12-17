@@ -9,6 +9,7 @@ const adminState = {
   eventSource: null,
   refreshing: false,
   pendingRefresh: false,
+  lastRefreshAt: 0,
 };
 
 const adminEls = {
@@ -346,6 +347,7 @@ async function refreshDashboard() {
     }
   } finally {
     adminState.refreshing = false;
+    adminState.lastRefreshAt = Date.now();
     if (adminState.pendingRefresh) {
       adminState.pendingRefresh = false;
       refreshDashboard();
@@ -356,7 +358,11 @@ async function refreshDashboard() {
 function startAdminPolling() {
   stopAdminPolling();
   adminState.eventSource = subscribeQueueUpdates(
-    () => refreshDashboard(),
+    () => {
+      if (Date.now() - adminState.lastRefreshAt >= 250) {
+        refreshDashboard();
+      }
+    },
     (mode) => setLiveIndicator("admin-live-indicator", mode)
   );
   adminState.pollTimer = window.setInterval(refreshDashboard, POLL_INTERVAL_MS);
