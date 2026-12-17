@@ -148,12 +148,34 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     CORS(app, supports_credentials=True)
 
     cfg_obj = type("RuntimeConfig", (), dict(app.config))
-    db = Database(cfg_obj)
+    db = None
+    db_init_error: str | None = None
+    try:
+        db = Database(cfg_obj)
+    except Exception as exc:  # pragma: no cover - surfaced via /api/health if remote DB fails
+        logging.exception("Database initialization failed")
+        db_init_error = f"{type(exc).__name__}: {exc}"
+
     broker = EventBroker()
     app.extensions["queuesense_db"] = db
     app.extensions["queuesense_broker"] = broker
 
     serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="queuesense-auth")
+
+    @app.before_request
+    def _ensure_db_ready() -> Any:
+        nonlocal db, db_init_error
+        if request.path.startswith("/static/") or request.path in ("/api/health", "/", "/admin"):
+            return None
+        if db is None:
+            try:
+                db = Database(cfg_obj)
+                db_init_error = None
+                app.extensions["queuesense_db"] = db
+            except Exception as exc:
+                db_init_error = f"{type(exc).__name__}: {exc}"
+                return jsonify({"error": f"Database unavailable ({db_init_error})"}), 503
+        return None
 
     def issue_auth_token(role: str, actor_id: int) -> str:
         payload = {"role": role, "id": actor_id}
@@ -249,6 +271,17 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     # ------------------------------------------------------------------
     @app.get("/api/health")
     def health() -> Any:
+        if db is None:
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "db_backend": app.config.get("DB_BACKEND"),
+                        "error": db_init_error,
+                    }
+                ),
+                503,
+            )
         return jsonify({"status": "ok", "db_backend": db.backend})
 
     @app.get("/api/stream")

@@ -302,9 +302,18 @@ def parse_postgres_url(database_url: str) -> dict[str, Any]:
     if parsed.scheme not in ("postgres", "postgresql"):
         raise ValueError("DATABASE_URL must start with postgres:// or postgresql://")
     qs = parse_qs(parsed.query)
-    sslmode = (qs.get("sslmode") or [""])[0].lower()
-    use_ssl = sslmode != "disable"
-    ssl_context = ssl.create_default_context() if use_ssl else None
+    sslmode = (qs.get("sslmode") or ["require"])[0].lower()
+    if sslmode == "disable":
+        ssl_context = None
+    elif sslmode in ("verify-ca", "verify-full"):
+        ssl_context = ssl.create_default_context()
+        if sslmode == "verify-ca":
+            ssl_context.check_hostname = False
+    else:
+        # Match libpq sslmode=require (TLS encrypted without failing on Supabase's custom CA)
+        ssl_context = ssl.create_default_context()
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
     return {
         "user": unquote(parsed.username or "postgres"),
         "password": unquote(parsed.password or ""),
