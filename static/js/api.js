@@ -75,3 +75,42 @@ function formatTime(isoStr) {
   if (Number.isNaN(d.getTime())) return isoStr;
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
+
+function setLiveIndicator(elementId, mode) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const label =
+    mode === "instant"
+      ? "Live · instant updates"
+      : "Live · auto-refresh";
+  el.innerHTML = `<span class="live-dot"></span> ${label}`;
+}
+
+function subscribeQueueUpdates(onUpdate, onModeChange) {
+  if (typeof window.EventSource !== "function") {
+    if (onModeChange) onModeChange("polling");
+    return null;
+  }
+
+  let source = null;
+  try {
+    source = new EventSource(`${API_BASE}/api/stream`, { withCredentials: true });
+  } catch {
+    if (onModeChange) onModeChange("polling");
+    return null;
+  }
+
+  source.addEventListener("connected", () => {
+    if (onModeChange) onModeChange("instant");
+  });
+
+  source.addEventListener("queue_update", () => {
+    if (onUpdate) onUpdate();
+  });
+
+  source.onerror = () => {
+    if (onModeChange) onModeChange("polling");
+  };
+
+  return source;
+}

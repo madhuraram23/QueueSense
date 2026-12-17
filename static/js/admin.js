@@ -6,7 +6,9 @@ const adminState = {
   report: null,
   reportDate: new Date().toISOString().slice(0, 10),
   pollTimer: null,
+  eventSource: null,
   refreshing: false,
+  pendingRefresh: false,
 };
 
 const adminEls = {
@@ -309,7 +311,11 @@ async function resetQueue(serviceId, serviceName, btn) {
 }
 
 async function refreshDashboard() {
-  if (!adminState.admin || adminState.refreshing) return;
+  if (!adminState.admin) return;
+  if (adminState.refreshing) {
+    adminState.pendingRefresh = true;
+    return;
+  }
   // Avoid wiping user input while typing in an avg-service-time number box
   const activeEl = document.activeElement;
   const editingAvgInput = activeEl && activeEl.classList.contains("inline-number");
@@ -340,15 +346,27 @@ async function refreshDashboard() {
     }
   } finally {
     adminState.refreshing = false;
+    if (adminState.pendingRefresh) {
+      adminState.pendingRefresh = false;
+      refreshDashboard();
+    }
   }
 }
 
 function startAdminPolling() {
   stopAdminPolling();
+  adminState.eventSource = subscribeQueueUpdates(
+    () => refreshDashboard(),
+    (mode) => setLiveIndicator("admin-live-indicator", mode)
+  );
   adminState.pollTimer = window.setInterval(refreshDashboard, POLL_INTERVAL_MS);
 }
 
 function stopAdminPolling() {
+  if (adminState.eventSource) {
+    adminState.eventSource.close();
+    adminState.eventSource = null;
+  }
   if (adminState.pollTimer) {
     window.clearInterval(adminState.pollTimer);
     adminState.pollTimer = null;

@@ -6,7 +6,9 @@ const state = {
   services: [],
   tokens: [],
   pollTimer: null,
+  eventSource: null,
   refreshing: false,
+  pendingRefresh: false,
 };
 
 const els = {
@@ -286,6 +288,9 @@ async function handleTakeToken(serviceId, btn) {
       { method: "POST", body: JSON.stringify({ service_id: serviceId }) },
       "user"
     );
+    state.tokens = [res.token, ...state.tokens.filter((t) => t.id !== res.token.id)];
+    renderTokens();
+    renderServices();
     showBanner(
       "alert-banner",
       `Token #${res.token.token_no} issued for ${res.token.service_name}!`,
@@ -343,23 +348,31 @@ async function restoreSession() {
 }
 
 async function refreshAll() {
-  if (state.refreshing) return;
+  if (state.refreshing) {
+    state.pendingRefresh = true;
+    return;
+  }
   state.refreshing = true;
   try {
-    const svcRes = await apiFetch("/api/services", {}, "user");
-    state.services = svcRes.services || [];
-
     if (state.user) {
-      try {
-        const tokRes = await apiFetch("/api/tokens", {}, "user");
+      const [svcRes, tokRes] = await Promise.all([
+        apiFetch("/api/services", {}, "user"),
+        apiFetch("/api/tokens", {}, "user").catch((err) => {
+          if (err.status === 401 || err.status === 403) {
+            setStoredAuthToken("user", "");
+            state.user = null;
+            renderAuthState();
+          }
+          return null;
+        }),
+      ]);
+      state.services = svcRes.services || [];
+      if (tokRes) {
         state.tokens = tokRes.tokens || [];
-      } catch (err) {
-        if (err.status === 401 || err.status === 403) {
-          setStoredAuthToken("user", "");
-          state.user = null;
-          renderAuthState();
-        }
       }
+    } else {
+      const svcRes = await apiFetch("/api/services", {}, "user");
+      state.services = svcRes.services || [];
     }
 
     renderTokens();
@@ -369,6 +382,10 @@ async function refreshAll() {
     showBanner("alert-banner", `Unable to reach server: ${err.message}`, "error");
   } finally {
     state.refreshing = false;
+    if (state.pendingRefresh) {
+      state.pendingRefresh = false;
+      refreshAll();
+    }
   }
 }
 
@@ -384,7 +401,14 @@ async function init() {
   renderAuthState();
   await refreshAll();
 
+  state.eventSource = subscribeQueueUpdates(
+    () => refreshAll(),
+    (mode) => setLiveIndicator("live-indicator", mode)
+  );
   state.pollTimer = window.setInterval(refreshAll, POLL_INTERVAL_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshAll();
+  });
 }
 
 init();

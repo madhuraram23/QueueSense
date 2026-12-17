@@ -323,3 +323,53 @@ def test_frontend_pages_and_health_endpoint(client):
     assert client.get("/").status_code == 200
     assert client.get("/admin").status_code == 200
 
+
+def test_sse_stream_and_broker_events(app, client):
+    stream_res = client.get("/api/stream?once=1")
+    assert stream_res.status_code == 200
+    assert "text/event-stream" in stream_res.content_type
+    body = stream_res.get_data(as_text=True)
+    assert "event: connected" in body
+
+    broker = app.extensions["queuesense_broker"]
+    sub = broker.subscribe()
+    try:
+        u1 = register_user(client, "Stream User", "9666666661")["token"]
+        admin_tok = login_admin(client)
+        svc_id = client.get("/api/services").get_json()["services"][0]["id"]
+
+        res = client.post(
+            "/api/tokens", json={"service_id": svc_id}, headers=auth_headers(u1)
+        )
+        assert res.status_code == 201
+        ev1 = sub.get(timeout=1.0)
+        assert '"token_created"' in ev1
+
+        nxt = client.post(
+            f"/api/admin/services/{svc_id}/next", headers=auth_headers(admin_tok)
+        )
+        assert nxt.status_code == 200
+        ev2 = sub.get(timeout=1.0)
+        assert '"queue_advanced"' in ev2
+    finally:
+        broker.unsubscribe(sub)
+
+
+def test_ten_concurrent_token_requests_unique_and_fast(app, client):
+    user_tokens = [
+        register_user(client, f"Concurrent {i}", f"97777777{i:02d}")["token"]
+        for i in range(10)
+    ]
+    svc_id = client.get("/api/services").get_json()["services"][0]["id"]
+
+    def take(bearer: str):
+        c = app.test_client()
+        return c.post("/api/tokens", json={"service_id": svc_id}, headers=auth_headers(bearer))
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        responses = list(pool.map(take, user_tokens))
+
+    assert [r.status_code for r in responses] == [201] * 10
+    assert sorted(r.get_json()["token"]["token_no"] for r in responses) == list(range(1, 11))
+
+

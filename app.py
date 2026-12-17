@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import queue
 import re
+import threading
+import time
 from datetime import date, datetime
 from functools import wraps
 from typing import Any, Callable
 
-from flask import Flask, jsonify, request, send_from_directory, session
+from flask import Flask, Response, jsonify, request, send_from_directory, session, stream_with_context
 from flask_cors import CORS
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -51,22 +55,19 @@ def _compute_token_view(
     service_id = token_row["service_id"]
     t_date = serialize_dt(token_row["token_date"])
 
-    serving_row = tx.query_one(
-        "SELECT token_no FROM tokens "
-        "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
-        "ORDER BY token_no ASC LIMIT 1",
-        (service_id, t_date),
+    stats_row = tx.query_one(
+        "SELECT "
+        "MIN(CASE WHEN status = 'serving' THEN token_no END) AS current_token, "
+        "COALESCE(SUM(CASE WHEN status = 'serving' OR (status = 'waiting' AND token_no < %s) "
+        "THEN 1 ELSE 0 END), 0) AS people_ahead "
+        "FROM tokens "
+        "WHERE service_id = %s AND token_date = %s AND status IN ('waiting', 'serving')",
+        (token_row["token_no"], service_id, t_date),
     )
-    current_token = serving_row["token_no"] if serving_row else None
+    current_token = stats_row["current_token"] if stats_row else None
 
     if token_row["status"] == "waiting":
-        ahead_row = tx.query_one(
-            "SELECT COUNT(*) AS cnt FROM tokens "
-            "WHERE service_id = %s AND token_date = %s "
-            "AND (status = 'serving' OR (status = 'waiting' AND token_no < %s))",
-            (service_id, t_date, token_row["token_no"]),
-        )
-        people_ahead = int(ahead_row["cnt"]) if ahead_row else 0
+        people_ahead = int(stats_row["people_ahead"]) if stats_row else 0
         avg_mins = int(service_row["avg_service_minutes"]) if service_row else 5
         estimated_wait = people_ahead * avg_mins
     else:
@@ -92,6 +93,49 @@ def _compute_token_view(
     }
 
 
+class EventBroker:
+    """In-memory pub/sub broker for instant Server-Sent Events (SSE) queue updates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[str]] = set()
+        self._version = 0
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=32)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_type: str = "queue_update", service_id: int | None = None) -> None:
+        with self._lock:
+            self._version += 1
+            payload = json.dumps(
+                {"version": self._version, "type": event_type, "service_id": service_id}
+            )
+            subscribers = list(self._subscribers)
+
+        for q in subscribers:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                pass
+
+
 def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     """Create and configure the QueueSense Flask application."""
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -104,7 +148,9 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
 
     cfg_obj = type("RuntimeConfig", (), dict(app.config))
     db = Database(cfg_obj)
+    broker = EventBroker()
     app.extensions["queuesense_db"] = db
+    app.extensions["queuesense_broker"] = broker
 
     serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="queuesense-auth")
 
@@ -198,11 +244,44 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
         return send_from_directory(static_dir, "admin.html")
 
     # ------------------------------------------------------------------
-    # Health & Auth endpoints
+    # Health, Realtime Stream & Auth endpoints
     # ------------------------------------------------------------------
     @app.get("/api/health")
     def health() -> Any:
         return jsonify({"status": "ok", "db_backend": db.backend})
+
+    @app.get("/api/stream")
+    def stream_updates() -> Any:
+        once = request.args.get("once") == "1"
+        is_vercel = bool(app.config.get("IS_VERCEL"))
+        max_seconds = 25.0 if is_vercel else 600.0
+
+        def generate():
+            q = broker.subscribe()
+            started = time.monotonic()
+            try:
+                init_payload = json.dumps({"version": broker.version, "type": "connected"})
+                yield f"retry: 2000\nevent: connected\ndata: {init_payload}\n\n"
+                if once:
+                    return
+                while time.monotonic() - started < max_seconds:
+                    try:
+                        payload = q.get(timeout=15.0)
+                        yield f"event: queue_update\ndata: {payload}\n\n"
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+            finally:
+                broker.unsubscribe(q)
+
+        return Response(
+            stream_with_context(generate()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/register")
     def register() -> Any:
@@ -393,24 +472,22 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
     def list_services() -> Any:
         today = today_str()
         with db.transaction(write=False) as tx:
-            services = tx.query_all(
-                "SELECT id, name, avg_service_minutes, status FROM services ORDER BY id ASC"
+            rows = tx.query_all(
+                "SELECT s.id, s.name, s.avg_service_minutes, s.status, "
+                "COALESCE(SUM(CASE WHEN t.status = 'waiting' THEN 1 ELSE 0 END), 0) AS queue_length, "
+                "MIN(CASE WHEN t.status = 'serving' THEN t.token_no END) AS current_token, "
+                "COALESCE(SUM(CASE WHEN t.status = 'serving' THEN 1 ELSE 0 END), 0) AS serving_count "
+                "FROM services s "
+                "LEFT JOIN tokens t "
+                "  ON t.service_id = s.id AND t.token_date = %s AND t.status IN ('waiting', 'serving') "
+                "GROUP BY s.id, s.name, s.avg_service_minutes, s.status "
+                "ORDER BY s.id ASC",
+                (today,),
             )
             result = []
-            for svc in services:
-                waiting_row = tx.query_one(
-                    "SELECT COUNT(*) AS cnt FROM tokens "
-                    "WHERE service_id = %s AND token_date = %s AND status = 'waiting'",
-                    (svc["id"], today),
-                )
-                serving_row = tx.query_one(
-                    "SELECT token_no FROM tokens "
-                    "WHERE service_id = %s AND token_date = %s AND status = 'serving' "
-                    "ORDER BY token_no ASC LIMIT 1",
-                    (svc["id"], today),
-                )
-                queue_length = int(waiting_row["cnt"]) if waiting_row else 0
-                has_serving = 1 if serving_row else 0
+            for svc in rows:
+                queue_length = int(svc["queue_length"])
+                has_serving = 1 if int(svc["serving_count"]) > 0 else 0
                 avg_mins = int(svc["avg_service_minutes"])
                 result.append(
                     {
@@ -419,7 +496,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                         "avg_service_minutes": avg_mins,
                         "status": svc["status"],
                         "queue_length": queue_length,
-                        "current_token": serving_row["token_no"] if serving_row else None,
+                        "current_token": svc["current_token"],
                         "estimated_wait_minutes": (queue_length + has_serving) * avg_mins,
                     }
                 )
@@ -505,6 +582,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             created_row = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, created_row, service)
 
+        broker.publish("token_created", service_id)
         return jsonify({"token": token_view}), 201
 
     @app.get("/api/tokens/<int:token_id>")
@@ -540,6 +618,8 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             )
             updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, updated)
+
+        broker.publish("token_cancelled", token_row["service_id"])
         return jsonify({"token": token_view, "message": "Token cancelled."})
 
     # ------------------------------------------------------------------
@@ -651,6 +731,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
         else:
             message = f"Completed token #{completed_token['token_no']}. Queue is now empty."
 
+        broker.publish("queue_advanced", service_id)
         return jsonify(
             {
                 "service_id": service_id,
@@ -700,6 +781,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
             updated = tx.query_one("SELECT * FROM tokens WHERE id = %s", (token_id,))
             token_view = _compute_token_view(tx, updated)
 
+        broker.publish("token_updated", token_row["service_id"])
         return jsonify({"token": token_view, "message": f"Token marked {target_status}."})
 
     @app.patch("/api/admin/services/<int:service_id>")
@@ -745,6 +827,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 (service_id,),
             )
 
+        broker.publish("service_updated", service_id)
         return jsonify({"service": updated, "message": "Service updated."})
 
     @app.post("/api/admin/services/<int:service_id>/reset")
@@ -763,6 +846,7 @@ def create_app(config_override: dict[str, Any] | None = None) -> Flask:
                 (now, service_id, today),
             )
 
+        broker.publish("queue_reset", service_id)
         return jsonify(
             {
                 "service_id": service_id,

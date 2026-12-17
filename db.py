@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -17,9 +18,11 @@ logger = logging.getLogger(__name__)
 try:
     import mysql.connector
     from mysql.connector import Error as MySQLError
+    from mysql.connector import pooling as mysql_pooling
 except ImportError:  # pragma: no cover - optional if mysql-connector is absent
     mysql = None
     MySQLError = Exception
+    mysql_pooling = None
 
 
 MYSQL_DDL_STATEMENTS = [
@@ -223,7 +226,22 @@ class Database:
         self.config = config
         self.backend = self._resolve_backend()
         self._sqlite_lock = threading.RLock()
+        self._sqlite_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=12)
+        self._mysql_pool = self._create_mysql_pool() if self.backend == "mysql" else None
         self.init_schema_and_seed()
+
+    def _create_mysql_pool(self) -> Any:  # pragma: no cover - depends on external MySQL daemon
+        return mysql_pooling.MySQLConnectionPool(
+            pool_name="queuesense_pool",
+            pool_size=10,
+            pool_reset_session=True,
+            host=self.config.MYSQL_HOST,
+            port=self.config.MYSQL_PORT,
+            user=self.config.MYSQL_USER,
+            password=self.config.MYSQL_PASSWORD,
+            database=self.config.MYSQL_DATABASE,
+            autocommit=False,
+        )
 
     def _resolve_backend(self) -> str:
         requested = getattr(self.config, "DB_BACKEND", "auto")
@@ -275,6 +293,8 @@ class Database:
 
     def _connect(self) -> Any:
         if self.backend == "mysql":
+            if self._mysql_pool is not None:
+                return self._mysql_pool.get_connection()
             return mysql.connector.connect(
                 host=self.config.MYSQL_HOST,
                 port=self.config.MYSQL_PORT,
@@ -283,6 +303,11 @@ class Database:
                 database=self.config.MYSQL_DATABASE,
                 autocommit=False,
             )
+
+        try:
+            return self._sqlite_pool.get_nowait()
+        except queue.Empty:
+            pass
 
         db_dir = os.path.dirname(os.path.abspath(self.config.SQLITE_PATH))
         if db_dir:
@@ -295,8 +320,20 @@ class Database:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 30000")
         return conn
+
+    def _release_sqlite(self, conn: sqlite3.Connection, healthy: bool) -> None:
+        if healthy:
+            try:
+                self._sqlite_pool.put_nowait(conn)
+                return
+            except queue.Full:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     @contextmanager
     def transaction(self, write: bool = True) -> Iterator[TransactionContext]:
@@ -306,16 +343,21 @@ class Database:
             if lock is not None:
                 lock.acquire()
             conn = self._connect()
+            healthy = True
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 ctx = TransactionContext(conn, "sqlite")
                 yield ctx
                 conn.commit()
             except Exception:
-                conn.rollback()
+                healthy = False
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 raise
             finally:
-                conn.close()
+                self._release_sqlite(conn, healthy)
                 if lock is not None:
                     lock.release()
         else:
@@ -326,13 +368,24 @@ class Database:
                 yield ctx
                 conn.commit()
             except Exception:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 raise
             finally:
                 conn.close()
 
     def init_schema_and_seed(self) -> None:
         """Create tables if missing and insert default admin and services if empty."""
+        if self.backend == "sqlite":
+            conn = self._connect()
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            finally:
+                self._release_sqlite(conn, True)
+
         statements = MYSQL_DDL_STATEMENTS if self.backend == "mysql" else SQLITE_DDL_STATEMENTS
         with self.transaction(write=True) as tx:
             for stmt in statements:
